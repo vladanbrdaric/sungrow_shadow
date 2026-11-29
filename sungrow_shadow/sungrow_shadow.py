@@ -17,11 +17,17 @@ The plan is made when new prices arrive (Greenely/Nord Pool publish tomorrow's
 prices around 13-15) and kept, so the inverter changes mode only a few times a
 day. It never writes to the inverter: it only logs what it would do.
 
-Run:  python3 sungrow_shadow.py            # loop every 15 min
+Every run is stored in its own SQLite database (/data/shadow.db in the add-on,
+removed with it) next to what the plan wanted the battery to do, and a small
+web page (HA sidebar, via ingress) charts actual against planned.
+
+Run:  python3 sungrow_shadow.py            # loop every 15 min + web page
       python3 sungrow_shadow.py --once     # one run
       python3 sungrow_shadow.py --demo     # fake prices, no inverter
 """
-import argparse, csv, datetime as dt, json, logging, math, os, time
+import argparse, datetime as dt, json, logging, math, os, sqlite3, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 # ---------------------------------------------------------------- config ----
 CFG = {
@@ -44,13 +50,15 @@ CFG = {
     # Decisions
     "min_spread_sek": 0.10,     # required gain per kWh after losses
     "min_block_hours": 1.0,     # shortest block worth switching for
-    "log_csv": "shadow_log.csv",
+    # Storage and web page
+    "retention_days": 90,
+    "db_path": "shadow.db",
+    "web_port": 8099,
 }
 if os.path.exists("/data/options.json"):           # Home Assistant add-on
     with open("/data/options.json") as f:
         CFG.update(json.load(f))
-    os.makedirs("/share/sungrow_shadow", exist_ok=True)
-    CFG["log_csv"] = "/share/sungrow_shadow/shadow_log.csv"
+    CFG["db_path"] = "/data/shadow.db"              # add-on private, removed on uninstall
 
 SLOT = dt.timedelta(minutes=15)
 SLOT_H = 0.25
@@ -267,6 +275,117 @@ def push_to_ha(inv, b, price_now, slots, why):
         except Exception as e:
             log.warning("could not update %s in HA: %s", entity, e)
 
+# -------------------------------------------------------------- storage -----
+def db():
+    con = sqlite3.connect(CFG["db_path"], timeout=10)
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+def init_db():
+    with db() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS samples (
+            ts                INTEGER PRIMARY KEY,  -- unix seconds
+            soc_pct           REAL,
+            battery_w         REAL,                 -- actual: + charge, - discharge
+            planned_battery_w REAL,                 -- what the plan would do now
+            planned_mode      TEXT,                 -- charge / hold / normal / peak
+            price_sek         REAL,
+            load_w            REAL,
+            pv_w              REAL,
+            grid_w            REAL                  -- + import, - export
+        );
+        CREATE TABLE IF NOT EXISTS plans (
+            ts     INTEGER PRIMARY KEY,
+            reason TEXT,
+            blocks TEXT                             -- JSON list of blocks
+        );""")
+
+def actual_battery_w(inv):
+    """Register 13021 is unsigned; the running-state bits give the direction."""
+    w = inv["battery_power_w"]
+    return -w if inv.get("discharging") else w
+
+def planned_battery_w(mode, inv):
+    """What the battery would do right now if the inverter followed the plan,
+    given the house load and PV measured at this moment."""
+    soc = inv["battery_soc_pct"]
+    full = soc >= CFG["max_soc"] * 100
+    empty = soc <= CFG["min_soc"] * 100
+    if mode == "charge":
+        return 0.0 if full else CFG["charge_kw"] * 1000
+    if mode == "hold":
+        return 0.0
+    surplus = inv["pv_power_w"] - inv["load_power_w"]   # self-consumption
+    if (surplus > 0 and full) or (surplus < 0 and empty):
+        return 0.0
+    return float(surplus)
+
+def save_sample(now, inv, price_now, b):
+    ts = int(now.timestamp())
+    with db() as con:
+        con.execute("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?,?,?)", (
+            ts, inv["battery_soc_pct"], actual_battery_w(inv),
+            planned_battery_w(b["mode"], inv),
+            "peak" if b.get("peak") else b["mode"],
+            round(price_now, 3), inv["load_power_w"], inv["pv_power_w"],
+            -inv["export_power_w"]))
+        cutoff = ts - CFG["retention_days"] * 86400
+        con.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+        con.execute("DELETE FROM plans WHERE ts < ?", (cutoff,))
+
+def save_plan(now, plan, why):
+    blocks = [{"start": x["start"].isoformat(), "end": x["end"].isoformat(),
+               "mode": x["mode"], "peak": x.get("peak", False),
+               "avg_price": round(x["avg"], 3) if x["avg"] is not None else None}
+              for x in plan]
+    with db() as con:
+        con.execute("INSERT OR REPLACE INTO plans VALUES (?,?,?)",
+                    (int(now.timestamp()), why, json.dumps(blocks)))
+
+# ------------------------------------------------------------- web page -----
+PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+
+class Web(BaseHTTPRequestHandler):
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path.endswith("/api/samples"):
+            q = parse_qs(u.query)
+            days = min(float(q.get("days", ["2"])[0]), CFG["retention_days"])
+            since = int(time.time() - days * 86400)
+            with db() as con:
+                rows = con.execute(
+                    "SELECT ts, soc_pct, battery_w, planned_battery_w, planned_mode, "
+                    "price_sek, load_w, pv_w, grid_w FROM samples WHERE ts >= ? "
+                    "ORDER BY ts", (since,)).fetchall()
+                plans = con.execute(
+                    "SELECT ts, reason FROM plans WHERE ts >= ? ORDER BY ts",
+                    (since,)).fetchall()
+            self.send(200, "application/json", json.dumps(
+                {"samples": rows, "plans": plans, "cfg": {
+                    "min_soc": CFG["min_soc"], "max_soc": CFG["max_soc"],
+                    "retention_days": CFG["retention_days"]}}).encode())
+        elif u.path.endswith("/"):
+            with open(PAGE, "rb") as f:
+                self.send(200, "text/html; charset=utf-8", f.read())
+        else:
+            self.send(404, "text/plain", b"not found")
+
+    def send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+def start_web():
+    srv = ThreadingHTTPServer(("0.0.0.0", CFG["web_port"]), Web)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("web page on port %d", CFG["web_port"])
+
 # ----------------------------------------------------------------- main -----
 STATE = {"plan": None, "price_end": None, "why": ""}
 
@@ -288,21 +407,14 @@ def run_once(demo=False):
         plan, why = make_plan(slots, inv["battery_soc_pct"])
         STATE.update(plan=plan, price_end=price_end, why=why)
         print_plan(plan, why)
+        save_plan(now, plan, why)
     b = mode_at(STATE["plan"], now) or {"mode": "normal", "avg": None}
     price_now = buy_price(slots[0][1])
     log.info("SOC %.0f%%  load %.0f W  PV %.0f W  grid %+.0f W  price %.2f SEK -> would: %s",
              inv["battery_soc_pct"], inv["load_power_w"], inv["pv_power_w"],
              -inv["export_power_w"], price_now, describe(b))
     push_to_ha(inv, b, price_now, slots, STATE["why"])
-    new = not os.path.exists(CFG["log_csv"])
-    with open(CFG["log_csv"], "a", newline="") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(["time", "soc_pct", "load_w", "pv_w", "grid_import_w",
-                        "battery_w", "price_sek", "planned_mode"])
-        w.writerow([now.isoformat(timespec="seconds"), inv["battery_soc_pct"],
-                    inv["load_power_w"], inv["pv_power_w"], -inv["export_power_w"],
-                    inv["battery_power_w"], round(price_now, 3), b["mode"]])
+    save_sample(now, inv, price_now, b)
 
 def demo_data(now):
     """Prices shaped like a typical winter day: cheap night, expensive 12-22."""
@@ -320,7 +432,8 @@ def demo_data(now):
         slots.append((t, p / 1.25 - 0.05))   # back to spot, so buy_price ~= p
         t += SLOT
     inv = {"battery_soc_pct": 55.0, "load_power_w": 1600, "pv_power_w": 0,
-           "export_power_w": -1600, "battery_power_w": 0}
+           "export_power_w": -1600, "battery_power_w": 0,
+           "charging": False, "discharging": False}
     return slots, inv
 
 def main():
@@ -329,6 +442,9 @@ def main():
     ap.add_argument("--demo", action="store_true")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    init_db()
+    if not (a.once or a.demo):
+        start_web()
     while True:
         try:
             run_once(a.demo)

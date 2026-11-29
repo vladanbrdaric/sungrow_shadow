@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battery: actual vs plan</title>
+<style>
+  :root {
+    --bg: #fafafa; --panel: #fff; --text: #1c1c1c; --muted: #6b6b6b; --grid: #e6e6e6;
+    --actual: #1e6fd9; --planned: #e8710a; --soc: #0b8a6f; --price: #9a9a9a;
+    --charge: rgba(67,160,71,.14); --hold: rgba(120,120,120,.13); --peak: rgba(251,140,0,.13);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111; --panel: #1b1b1b; --text: #e8e8e8; --muted: #9a9a9a; --grid: #2c2c2c;
+      --actual: #5b9cff; --planned: #ff9a3d; --soc: #35c9a5; --price: #777;
+      --charge: rgba(102,187,106,.16); --hold: rgba(160,160,160,.12); --peak: rgba(255,167,38,.15);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 auto 0 0; }
+  .ranges button { border: 1px solid var(--grid); background: var(--panel); color: var(--text);
+                   padding: 5px 11px; border-radius: 6px; cursor: pointer; font: inherit; }
+  .ranges button.on { border-color: var(--actual); color: var(--actual); font-weight: 600; }
+  .panel { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px;
+           padding: 12px 12px 6px; margin-bottom: 12px; position: relative; }
+  .panel h2 { font-size: 13px; font-weight: 600; margin: 0 0 6px; color: var(--muted); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .legend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
+  .legend i.dash { border-top-style: dashed; }
+  .legend i.band { height: 10px; border: 0; border-radius: 2px; }
+  canvas { display: block; width: 100%; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .stat { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px; padding: 10px 12px; }
+  .stat .k { font-size: 12px; color: var(--muted); }
+  .stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .s { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #tip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--grid);
+         border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.15);
+         display: none; z-index: 10; font-variant-numeric: tabular-nums; min-width: 190px; }
+  #tip b { display: block; margin-bottom: 4px; }
+  #tip div { display: flex; justify-content: space-between; gap: 14px; }
+  #empty { padding: 40px; text-align: center; color: var(--muted); display: none; }
+  footer { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Battery: actual vs plan</h1>
+  <div class="ranges">
+    <button data-days="1">24 h</button><button data-days="7" class="on">7 d</button><button data-days="30">30 d</button><button data-days="90">90 d</button>
+  </div>
+</header>
+
+<div class="stats" id="stats"></div>
+
+<div class="panel">
+  <h2>Battery power (kW): + charging, − discharging</h2>
+  <div class="legend">
+    <span><i style="border-color:var(--actual)"></i>Actual (inverter)</span>
+    <span><i class="dash" style="border-color:var(--planned)"></i>Planned (shadow planner)</span>
+    <span><i class="band" style="background:var(--charge)"></i>Plan: charge</span>
+    <span><i class="band" style="background:var(--hold)"></i>Plan: hold</span>
+    <span><i class="band" style="background:var(--peak)"></i>Plan: peak</span>
+  </div>
+  <canvas id="power" height="320"></canvas>
+  <div id="empty">No data yet. The add-on saves a sample every 15 minutes.</div>
+</div>
+
+<div class="panel">
+  <h2>State of charge and price</h2>
+  <div class="legend">
+    <span><i style="border-color:var(--soc)"></i>SOC % (left)</span>
+    <span><i style="border-color:var(--price)"></i>Price SEK/kWh (right)</span>
+  </div>
+  <canvas id="soc" height="200"></canvas>
+</div>
+
+<footer id="foot"></footer>
+<div id="tip"></div>
+
+<script>
+const GAP = 40 * 60;            // seconds without a sample before the line breaks
+const STEP = 15 * 60;           // one sample covers 15 minutes
+let days = 7, data = null, hoverTs = null;
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const MODE = { charge: "Charge", hold: "Hold", normal: "Normal", peak: "Normal (peak)" };
+
+document.querySelectorAll(".ranges button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".ranges button").forEach(x => x.classList.toggle("on", x === b));
+  days = +b.dataset.days; load();
+});
+
+async function load() {
+  const r = await fetch("api/samples?days=" + days, { cache: "no-store" });
+  data = await r.json();
+  stats(); draw();
+}
+
+// ---- chart helpers ---------------------------------------------------------
+function setup(cv) {
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.getAttribute("height");
+  cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
+  const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { g, w, h, L: 48, R: 48, T: 8, B: 24 };
+}
+function niceTicks(lo, hi, n) {
+  const span = hi - lo || 1, step0 = span / n, mag = 10 ** Math.floor(Math.log10(step0));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= step0);
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
+  return out;
+}
+function frame(c, t0, t1) {
+  c.x = ts => c.L + (ts - t0) / (t1 - t0) * (c.w - c.L - c.R);
+  c.t = px => t0 + (px - c.L) / (c.w - c.L - c.R) * (t1 - t0);
+}
+function yScale(c, lo, hi) { return v => c.T + (1 - (v - lo) / (hi - lo)) * (c.h - c.T - c.B); }
+function xAxis(c, t0, t1) {
+  const g = c.g, spanH = (t1 - t0) / 3600;
+  const stepH = spanH <= 30 ? 3 : spanH <= 8 * 24 ? 24 : spanH <= 31 * 24 ? 24 * 3 : 24 * 7;
+  g.fillStyle = css("--muted"); g.font = "11px system-ui"; g.textAlign = "center";
+  const d = new Date(t0 * 1000); d.setMinutes(0, 0, 0);
+  if (stepH >= 24) d.setHours(0); else d.setHours(Math.ceil(d.getHours() / stepH) * stepH);
+  for (; d.getTime() / 1000 <= t1; stepH >= 24 ? d.setDate(d.getDate() + stepH / 24) : d.setHours(d.getHours() + stepH)) {
+    const ts = d.getTime() / 1000; if (ts < t0) continue;
+    const x = c.x(ts);
+    g.strokeStyle = css("--grid"); g.beginPath(); g.moveTo(x, c.T); g.lineTo(x, c.h - c.B); g.stroke();
+    const lab = stepH >= 24 ? d.toLocaleDateString(undefined, { weekday: spanH <= 8 * 24 ? "short" : undefined, day: "numeric", month: "short" })
+                            : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    g.fillText(lab, x, c.h - 6);
+  }
+}
+function yAxis(c, ticks, y, side, fmt) {
+  const g = c.g; g.font = "11px system-ui"; g.fillStyle = css("--muted");
+  g.textAlign = side === "L" ? "right" : "left";
+  for (const v of ticks) {
+    const yy = y(v);
+    if (side === "L") { g.strokeStyle = css("--grid"); g.beginPath(); g.moveTo(c.L, yy); g.lineTo(c.w - c.R, yy); g.stroke(); }
+    g.fillText(fmt(v), side === "L" ? c.L - 6 : c.w - c.R + 6, yy + 4);
+  }
+}
+function stepLine(c, rows, col, y, color, dash) {
+  const g = c.g; g.strokeStyle = color; g.lineWidth = 1.8; g.setLineDash(dash || []);
+  g.beginPath(); let prev = null;
+  for (const r of rows) {
+    const v = r[col]; if (v == null) { prev = null; continue; }
+    const x = c.x(r[0]), yy = y(v);
+    if (prev && r[0] - prev[0] <= GAP) { g.lineTo(x, y(prev[col])); g.lineTo(x, yy); }
+    else { if (prev) g.lineTo(c.x(prev[0] + STEP), y(prev[col])); g.moveTo(x, yy); }
+    prev = r;
+  }
+  if (prev) g.lineTo(c.x(Math.min(prev[0] + STEP, Date.now() / 1000)), y(prev[col]));
+  g.stroke(); g.setLineDash([]);
+}
+function bands(c, rows) {
+  // Merge consecutive samples with the same mode into one rectangle.
+  const g = c.g, cols = { charge: "--charge", hold: "--hold", peak: "--peak" };
+  let start = null, mode = null, end = null;
+  const flush = () => {
+    if (start != null && cols[mode]) {
+      g.fillStyle = css(cols[mode]);
+      g.fillRect(Math.round(c.x(start)), c.T, Math.round(c.x(end)) - Math.round(c.x(start)), c.h - c.T - c.B);
+    }
+  };
+  rows.forEach((r, i) => {
+    const next = rows[i + 1], e = next && next[0] - r[0] <= GAP ? next[0] : r[0] + STEP;
+    if (r[4] === mode && r[0] === end) { end = e; return; }
+    flush(); start = r[0]; mode = r[4]; end = e;
+  });
+  flush();
+}
+function crosshair(c) {
+  if (hoverTs == null) return;
+  const x = c.x(hoverTs); if (x < c.L || x > c.w - c.R) return;
+  c.g.strokeStyle = css("--muted"); c.g.setLineDash([3, 3]); c.g.beginPath();
+  c.g.moveTo(x, c.T); c.g.lineTo(x, c.h - c.B); c.g.stroke(); c.g.setLineDash([]);
+}
+
+// ---- drawing ---------------------------------------------------------------
+const charts = {};
+function draw() {
+  const rows = data ? data.samples : [];
+  document.getElementById("empty").style.display = rows.length ? "none" : "block";
+  document.getElementById("power").style.display = rows.length ? "block" : "none";
+  const t1 = Date.now() / 1000, t0 = t1 - days * 86400;
+
+  // Power panel
+  const p = charts.power = setup(document.getElementById("power")); frame(p, t0, t1);
+  let lo = 0, hi = 0;
+  for (const r of rows) for (const v of [r[2], r[3]]) if (v != null) { lo = Math.min(lo, v / 1000); hi = Math.max(hi, v / 1000); }
+  lo = Math.floor(lo - 0.3); hi = Math.ceil(hi + 0.3);
+  const py = yScale(p, lo, hi);
+  bands(p, rows);
+  yAxis(p, niceTicks(lo, hi, 6), py, "L", v => v.toFixed(v % 1 ? 1 : 0));
+  xAxis(p, t0, t1);
+  p.g.strokeStyle = css("--muted"); p.g.beginPath(); p.g.moveTo(p.L, py(0)); p.g.lineTo(p.w - p.R, py(0)); p.g.stroke();
+  const kw = rows.map(r => [r[0], null, r[2] == null ? null : r[2] / 1000, r[3] == null ? null : r[3] / 1000]);
+  stepLine(p, kw, 2, py, css("--actual"));
+  stepLine(p, kw, 3, py, css("--planned"), [6, 4]);
+  crosshair(p);
+
+  // SOC and price panel
+  const s = charts.soc = setup(document.getElementById("soc")); frame(s, t0, t1);
+  const sy = yScale(s, 0, 100);
+  let pmax = 0; for (const r of rows) if (r[5] != null) pmax = Math.max(pmax, r[5]);
+  pmax = Math.max(1, Math.ceil(pmax * 2) / 2);
+  const ry = yScale(s, 0, pmax);
+  bands(s, rows);
+  yAxis(s, [0, 25, 50, 75, 100], sy, "L", v => v + "%");
+  yAxis(s, niceTicks(0, pmax, 4), ry, "R", v => v.toFixed(1));
+  xAxis(s, t0, t1);
+  if (data) {
+    const lim = data.cfg;
+    s.g.strokeStyle = css("--soc"); s.g.globalAlpha = .35; s.g.setLineDash([2, 3]);
+    for (const v of [lim.min_soc * 100, lim.max_soc * 100]) { s.g.beginPath(); s.g.moveTo(s.L, sy(v)); s.g.lineTo(s.w - s.R, sy(v)); s.g.stroke(); }
+    s.g.globalAlpha = 1; s.g.setLineDash([]);
+  }
+  stepLine(s, rows, 5, ry, css("--price"));
+  stepLine(s, rows, 1, sy, css("--soc"));
+  crosshair(s);
+}
+
+// ---- summary ---------------------------------------------------------------
+function stats() {
+  const rows = data.samples, h = STEP / 3600;
+  let ac = 0, ad = 0, pc = 0, pd = 0, absDiff = 0, n = 0, agree = 0, costA = 0, costP = 0;
+  const dir = w => w > 200 ? 1 : w < -200 ? -1 : 0;
+  for (const r of rows) {
+    const a = r[2] / 1000, p = r[3] / 1000;
+    if (a > 0) ac += a * h; else ad -= a * h;
+    if (p > 0) pc += p * h; else pd -= p * h;
+    absDiff += Math.abs(a - p); n++;
+    if (dir(r[2]) === dir(r[3])) agree++;
+    // Grid energy cost: what you bought (actual) vs what the plan would buy.
+    // The plan's grid draw = actual grid draw + (planned - actual battery power).
+    if (r[5] != null && r[8] != null) {
+      costA += Math.max(0, r[8] / 1000) * h * r[5];
+      costP += Math.max(0, (r[8] + r[3] - r[2]) / 1000) * h * r[5];
+    }
+  }
+  const f = (v, d = 1) => v.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+  const items = n ? [
+    ["Charged into battery", f(ac) + " kWh", "plan: " + f(pc) + " kWh"],
+    ["Discharged from battery", f(ad) + " kWh", "plan: " + f(pd) + " kWh"],
+    ["Same direction as plan", f(agree / n * 100, 0) + " %", "of " + n + " samples"],
+    ["Average difference", f(absDiff / n, 2) + " kW", "actual vs planned"],
+    ["Grid cost (estimate)", f(costA, 0) + " SEK", "plan: " + f(costP, 0) + " SEK"],
+  ] : [];
+  document.getElementById("stats").innerHTML = items.map(([k, v, s]) =>
+    `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
+  const last = rows[rows.length - 1];
+  document.getElementById("foot").textContent = n
+    ? `${n} samples in range · last ${new Date(last[0] * 1000).toLocaleString()} · kept ${data.cfg.retention_days} days · ${data.plans.length} new plan(s) in range`
+    : "";
+}
+
+// ---- hover -----------------------------------------------------------------
+const tip = document.getElementById("tip");
+function nearest(ts) {
+  const rows = data.samples; let best = null;
+  for (const r of rows) if (r[0] <= ts && ts - r[0] <= STEP) best = r;
+  return best;
+}
+for (const id of ["power", "soc"]) {
+  const cv = document.getElementById(id);
+  cv.onmousemove = e => {
+    if (!data || !charts[id]) return;
+    const rect = cv.getBoundingClientRect(); hoverTs = charts[id].t(e.clientX - rect.left);
+    const r = nearest(hoverTs); draw();
+    if (!r) { tip.style.display = "none"; return; }
+    const kw = w => (w / 1000).toFixed(2) + " kW";
+    tip.innerHTML = `<b>${new Date(r[0] * 1000).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</b>
+      <div><span>Plan</span><span>${MODE[r[4]] || r[4]}</span></div>
+      <div><span>Actual battery</span><span>${kw(r[2])}</span></div>
+      <div><span>Planned battery</span><span>${kw(r[3])}</span></div>
+      <div><span>Difference</span><span>${kw(r[2] - r[3])}</span></div>
+      <div><span>SOC</span><span>${r[1].toFixed(0)} %</span></div>
+      <div><span>Price</span><span>${r[5].toFixed(2)} SEK</span></div>
+      <div><span>Load / PV</span><span>${(r[6] / 1000).toFixed(1)} / ${(r[7] / 1000).toFixed(1)} kW</span></div>
+      <div><span>Grid</span><span>${kw(r[8])}</span></div>`;
+    tip.style.display = "block";
+    const x = e.clientX + 16, w = tip.offsetWidth;
+    tip.style.left = (x + w > innerWidth ? e.clientX - w - 16 : x) + "px";
+    tip.style.top = Math.min(e.clientY + 12, innerHeight - tip.offsetHeight - 8) + "px";
+  };
+  cv.onmouseleave = () => { hoverTs = null; tip.style.display = "none"; draw(); };
+}
+
+addEventListener("resize", () => data && draw());
+setInterval(load, 5 * 60 * 1000);
+load();
+</script>
+</body>
+</html>

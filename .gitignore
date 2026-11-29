@@ -1,2 +1,5 @@
 __pycache__/
 *.csv
+*.db
+*.db-wal
+*.db-shm
