@@ -8,13 +8,13 @@
   :root {
     --bg: #fafafa; --panel: #fff; --text: #1c1c1c; --muted: #6b6b6b; --grid: #e6e6e6;
     --actual: #1e6fd9; --planned: #e8710a; --soc: #0b8a6f; --price: #9a9a9a;
-    --charge: rgba(67,160,71,.14); --hold: rgba(120,120,120,.13); --peak: rgba(251,140,0,.13);
+    --charge: #66bb6a; --hold: #b0b0b0; --normal: #ffcc80; --peak: #fb8c00; --other: #ab47bc;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #111; --panel: #1b1b1b; --text: #e8e8e8; --muted: #9a9a9a; --grid: #2c2c2c;
       --actual: #5b9cff; --planned: #ff9a3d; --soc: #35c9a5; --price: #777;
-      --charge: rgba(102,187,106,.16); --hold: rgba(160,160,160,.12); --peak: rgba(255,167,38,.15);
+      --charge: #43a047; --hold: #5f5f5f; --normal: #8a6a3c; --peak: #e07b00; --other: #8e44ad;
     }
   }
   * { box-sizing: border-box; }
@@ -44,6 +44,8 @@
   #tip b { display: block; margin-bottom: 4px; }
   #tip div { display: flex; justify-content: space-between; gap: 14px; }
   #empty { padding: 40px; text-align: center; color: var(--muted); display: none; }
+  .sched { font-size: 13px; color: var(--muted); margin: -4px 0 12px; }
+  .sched b { color: var(--text); font-weight: 600; }
   footer { font-size: 12px; color: var(--muted); }
 </style>
 </head>
@@ -55,6 +57,7 @@
   </div>
 </header>
 
+<div class="sched" id="sched"></div>
 <div class="stats" id="stats"></div>
 
 <div class="panel">
@@ -62,9 +65,13 @@
   <div class="legend">
     <span><i style="border-color:var(--actual)"></i>Actual (inverter)</span>
     <span><i class="dash" style="border-color:var(--planned)"></i>Planned (shadow planner)</span>
-    <span><i class="band" style="background:var(--charge)"></i>Plan: charge</span>
-    <span><i class="band" style="background:var(--hold)"></i>Plan: hold</span>
-    <span><i class="band" style="background:var(--peak)"></i>Plan: peak</span>
+  </div>
+  <div class="legend">
+    <span style="margin-right:4px">Top strips, <b>Inverter</b> = your iSolarCloud schedule, <b>Plan</b> = shadow planner:</span>
+    <span><i class="band" style="background:var(--charge)"></i>Forced charge</span>
+    <span><i class="band" style="background:var(--hold)"></i>Hold (no discharge)</span>
+    <span><i class="band" style="background:var(--normal)"></i>May discharge</span>
+    <span><i class="band" style="background:var(--peak)"></i>Peak (plan)</span>
   </div>
   <canvas id="power" height="320"></canvas>
   <div id="empty">No data yet. The add-on saves a sample every 15 minutes.</div>
@@ -87,7 +94,8 @@ const GAP = 40 * 60;            // seconds without a sample before the line brea
 const STEP = 15 * 60;           // one sample covers 15 minutes
 let days = 7, data = null, hoverTs = null;
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-const MODE = { charge: "Charge", hold: "Hold", normal: "Normal", peak: "Normal (peak)" };
+const MODE = { charge: "Forced charge", hold: "Hold (no discharge)", normal: "May discharge",
+               peak: "May discharge (peak)", other: "Other EMS mode" };
 
 document.querySelectorAll(".ranges button").forEach(b => b.onclick = () => {
   document.querySelectorAll(".ranges button").forEach(x => x.classList.toggle("on", x === b));
@@ -101,11 +109,11 @@ async function load() {
 }
 
 // ---- chart helpers ---------------------------------------------------------
-function setup(cv) {
+function setup(cv, T = 8) {
   const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.getAttribute("height");
   cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { g, w, h, L: 48, R: 48, T: 8, B: 24 };
+  return { g, w, h, L: 60, R: 48, T, B: 24 };
 }
 function niceTicks(lo, hi, n) {
   const span = hi - lo || 1, step0 = span / n, mag = 10 ** Math.floor(Math.log10(step0));
@@ -155,20 +163,22 @@ function stepLine(c, rows, col, y, color, dash) {
   if (prev) g.lineTo(c.x(Math.min(prev[0] + STEP, Date.now() / 1000)), y(prev[col]));
   g.stroke(); g.setLineDash([]);
 }
-function bands(c, rows) {
-  // Merge consecutive samples with the same mode into one rectangle.
-  const g = c.g, cols = { charge: "--charge", hold: "--hold", peak: "--peak" };
+function strip(c, rows, col, y, h, label) {
+  // One coloured row per mode; consecutive samples with the same mode merge.
+  const g = c.g, cols = { charge: "--charge", hold: "--hold", normal: "--normal", peak: "--peak", other: "--other" };
+  g.fillStyle = css("--muted"); g.font = "11px system-ui"; g.textAlign = "right";
+  g.fillText(label, c.L - 6, y + h - 2);
   let start = null, mode = null, end = null;
   const flush = () => {
     if (start != null && cols[mode]) {
       g.fillStyle = css(cols[mode]);
-      g.fillRect(Math.round(c.x(start)), c.T, Math.round(c.x(end)) - Math.round(c.x(start)), c.h - c.T - c.B);
+      g.fillRect(Math.round(c.x(start)), y, Math.round(c.x(end)) - Math.round(c.x(start)), h);
     }
   };
   rows.forEach((r, i) => {
     const next = rows[i + 1], e = next && next[0] - r[0] <= GAP ? next[0] : r[0] + STEP;
-    if (r[4] === mode && r[0] === end) { end = e; return; }
-    flush(); start = r[0]; mode = r[4]; end = e;
+    if (r[col] === mode && r[0] === end) { end = e; return; }
+    flush(); start = r[0]; mode = r[col]; end = e;
   });
   flush();
 }
@@ -188,12 +198,13 @@ function draw() {
   const t1 = Date.now() / 1000, t0 = t1 - days * 86400;
 
   // Power panel
-  const p = charts.power = setup(document.getElementById("power")); frame(p, t0, t1);
+  const p = charts.power = setup(document.getElementById("power"), 44); frame(p, t0, t1);
   let lo = 0, hi = 0;
   for (const r of rows) for (const v of [r[2], r[3]]) if (v != null) { lo = Math.min(lo, v / 1000); hi = Math.max(hi, v / 1000); }
   lo = Math.floor(lo - 0.3); hi = Math.ceil(hi + 0.3);
   const py = yScale(p, lo, hi);
-  bands(p, rows);
+  strip(p, rows, 9, 4, 14, "Inverter");
+  strip(p, rows, 4, 22, 14, "Plan");
   yAxis(p, niceTicks(lo, hi, 6), py, "L", v => v.toFixed(v % 1 ? 1 : 0));
   xAxis(p, t0, t1);
   p.g.strokeStyle = css("--muted"); p.g.beginPath(); p.g.moveTo(p.L, py(0)); p.g.lineTo(p.w - p.R, py(0)); p.g.stroke();
@@ -208,7 +219,6 @@ function draw() {
   let pmax = 0; for (const r of rows) if (r[5] != null) pmax = Math.max(pmax, r[5]);
   pmax = Math.max(1, Math.ceil(pmax * 2) / 2);
   const ry = yScale(s, 0, pmax);
-  bands(s, rows);
   yAxis(s, [0, 25, 50, 75, 100], sy, "L", v => v + "%");
   yAxis(s, niceTicks(0, pmax, 4), ry, "R", v => v.toFixed(1));
   xAxis(s, t0, t1);
@@ -226,7 +236,7 @@ function draw() {
 // ---- summary ---------------------------------------------------------------
 function stats() {
   const rows = data.samples, h = STEP / 3600;
-  let ac = 0, ad = 0, pc = 0, pd = 0, absDiff = 0, n = 0, agree = 0, costA = 0, costP = 0;
+  let ac = 0, ad = 0, pc = 0, pd = 0, absDiff = 0, n = 0, agree = 0, costA = 0, costP = 0, sm = 0, sn = 0;
   const dir = w => w > 200 ? 1 : w < -200 ? -1 : 0;
   for (const r of rows) {
     const a = r[2] / 1000, p = r[3] / 1000;
@@ -234,6 +244,7 @@ function stats() {
     if (p > 0) pc += p * h; else pd -= p * h;
     absDiff += Math.abs(a - p); n++;
     if (dir(r[2]) === dir(r[3])) agree++;
+    if (r[9]) { sn++; if (r[9] === (r[4] === "peak" ? "normal" : r[4])) sm++; }
     // Grid energy cost: what you bought (actual) vs what the plan would buy.
     // The plan's grid draw = actual grid draw + (planned - actual battery power).
     if (r[5] != null && r[8] != null) {
@@ -245,10 +256,14 @@ function stats() {
   const items = n ? [
     ["Charged into battery", f(ac) + " kWh", "plan: " + f(pc) + " kWh"],
     ["Discharged from battery", f(ad) + " kWh", "plan: " + f(pd) + " kWh"],
-    ["Same direction as plan", f(agree / n * 100, 0) + " %", "of " + n + " samples"],
+    ["Inverter schedule = plan", sn ? f(sm / sn * 100, 0) + " %" : "–", sn ? "of the time" : "no schedule saved yet"],
+    ["Battery same direction as plan", f(agree / n * 100, 0) + " %", "of " + n + " samples"],
     ["Average difference", f(absDiff / n, 2) + " kW", "actual vs planned"],
     ["Grid cost (estimate)", f(costA, 0) + " SEK", "plan: " + f(costP, 0) + " SEK"],
   ] : [];
+  document.getElementById("sched").innerHTML = data.schedule
+    ? `<b>Inverter schedule now:</b> ${data.schedule.text} <span>(since ${new Date(data.schedule.since * 1000).toLocaleString()})</span>`
+    : "Inverter schedule not read yet.";
   document.getElementById("stats").innerHTML = items.map(([k, v, s]) =>
     `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
   const last = rows[rows.length - 1];
@@ -273,6 +288,7 @@ for (const id of ["power", "soc"]) {
     if (!r) { tip.style.display = "none"; return; }
     const kw = w => (w / 1000).toFixed(2) + " kW";
     tip.innerHTML = `<b>${new Date(r[0] * 1000).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</b>
+      <div><span>Inverter schedule</span><span>${MODE[r[9]] || "–"}</span></div>
       <div><span>Plan</span><span>${MODE[r[4]] || r[4]}</span></div>
       <div><span>Actual battery</span><span>${kw(r[2])}</span></div>
       <div><span>Planned battery</span><span>${kw(r[3])}</span></div>

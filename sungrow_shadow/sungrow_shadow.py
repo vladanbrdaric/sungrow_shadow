@@ -72,8 +72,62 @@ REG = {
     "battery_power_w": (13021, "u16"),
     "battery_soc_pct": (13022, "u16", 0.1),
     "pv_power_w":      (5016,  "u32"),
-    "running_state":   (13000, "u16"),   # bit1 charging, bit2 discharging
 }
+
+def _holding(c, addr, count):
+    try:
+        r = c.read_holding_registers(addr, count=count, device_id=CFG["slave_id"])
+    except TypeError:
+        r = c.read_holding_registers(addr, count=count, slave=CFG["slave_id"])
+    if r.isError():
+        raise IOError(f"read holding {addr} failed: {r}")
+    return r.registers
+
+def read_schedule(c):
+    """The manual schedule set in iSolarCloud (self-consumption -> advanced
+    settings), from 0-based holding registers found on this SH10RT:
+      13049        EMS mode (0 = self-consumption)
+      13057/13058  max / min SOC (0.1 %)
+      13130        discharge time windows on (0xAA) / off (0x55)
+      13131-13138  discharge windows 1-2: start h, start m, end h, end m
+      13139        forced charging on (0xAA) / off (0x55)
+      13140        forced charging valid day
+      13141-13150  forced charging 1-2: start h, start m, end h, end m, target SOC %
+    """
+    ems = _holding(c, 13049, 10)
+    r = _holding(c, 13130, 21)                      # 13130 .. 13150
+    hm = lambda h, m: f"{h:02d}:{m:02d}"
+    dis = [(hm(*r[i:i + 2]), hm(*r[i + 2:i + 4])) for i in (1, 5)]
+    chg = [(hm(*r[i:i + 2]), hm(*r[i + 2:i + 4]), r[i + 4]) for i in (11, 16)]
+    return {
+        "ems_mode": ems[0],
+        "max_soc_pct": ems[8] / 10, "min_soc_pct": ems[9] / 10,
+        "discharge_windows_on": r[0] == 0xAA,
+        "discharge_windows": [{"start": a, "end": b} for a, b in dis if a != b],
+        "forced_charge_on": r[9] == 0xAA,
+        "forced_charge_valid_day": r[10],
+        "forced_charge": [{"start": a, "end": b, "target_soc": s} for a, b, s in chg if a != b],
+    }
+
+def _in_window(hhmm, w):
+    a, b = w["start"], w["end"]
+    return a <= hhmm < b if a < b else (hhmm >= a or hhmm < b)   # wraps midnight
+
+def schedule_mode(sched, now):
+    """Mode the manual schedule puts the battery in at `now`, in the planner's
+    words: charge (forced charging), normal (may discharge) or hold."""
+    if not sched:
+        return None
+    if sched["ems_mode"] != 0:
+        return "other"
+    t = now.strftime("%H:%M")
+    # valid day: 1 = every day (confirmed in iSolarCloud), otherwise working days
+    day_ok = sched["forced_charge_valid_day"] == 1 or now.weekday() < 5
+    if sched["forced_charge_on"] and day_ok and any(_in_window(t, w) for w in sched["forced_charge"]):
+        return "charge"
+    if sched["discharge_windows_on"]:
+        return "normal" if any(_in_window(t, w) for w in sched["discharge_windows"]) else "hold"
+    return "normal"
 
 def read_inverter():
     from pymodbus.client import ModbusTcpClient
@@ -101,11 +155,13 @@ def read_inverter():
                 v = regs[0]
             out[name] = v * scale
             time.sleep(0.05)
+        try:
+            out["schedule"] = read_schedule(c)
+        except Exception as e:
+            log.warning("could not read the inverter schedule: %s", e)
+            out["schedule"] = None
     finally:
         c.close()
-    st = int(out.pop("running_state"))
-    out["charging"] = bool(st & 0x02)
-    out["discharging"] = bool(st & 0x04)
     return out
 
 # --------------------------------------------------------------- prices -----
@@ -293,18 +349,29 @@ def init_db():
             price_sek         REAL,
             load_w            REAL,
             pv_w              REAL,
-            grid_w            REAL                  -- + import, - export
+            grid_w            REAL,                 -- + import, - export
+            schedule_mode     TEXT                  -- the manual inverter schedule
         );
         CREATE TABLE IF NOT EXISTS plans (
             ts     INTEGER PRIMARY KEY,
             reason TEXT,
             blocks TEXT                             -- JSON list of blocks
+        );
+        CREATE TABLE IF NOT EXISTS schedules (      -- one row per change
+            ts       INTEGER PRIMARY KEY,
+            schedule TEXT                           -- JSON from read_schedule()
         );""")
+        cols = [r[1] for r in con.execute("PRAGMA table_info(samples)")]
+        if "schedule_mode" not in cols:             # database from 0.4.0
+            con.execute("ALTER TABLE samples ADD COLUMN schedule_mode TEXT")
 
 def actual_battery_w(inv):
-    """Register 13021 is unsigned; the running-state bits give the direction."""
+    """Register 13021 is unsigned and the running-state bits don't show the
+    direction on this inverter, so take the sign from the power balance:
+    PV + grid import = load + battery charge + export."""
     w = inv["battery_power_w"]
-    return -w if inv.get("discharging") else w
+    balance = inv["pv_power_w"] - inv["load_power_w"] - inv["export_power_w"]
+    return w if balance >= 0 else -w
 
 def planned_battery_w(mode, inv):
     """What the battery would do right now if the inverter followed the plan,
@@ -323,16 +390,40 @@ def planned_battery_w(mode, inv):
 
 def save_sample(now, inv, price_now, b):
     ts = int(now.timestamp())
+    sched = inv.get("schedule")
     with db() as con:
-        con.execute("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?,?,?)", (
+        con.execute("INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?,?,?,?,?,?)", (
             ts, inv["battery_soc_pct"], actual_battery_w(inv),
             planned_battery_w(b["mode"], inv),
             "peak" if b.get("peak") else b["mode"],
             round(price_now, 3), inv["load_power_w"], inv["pv_power_w"],
-            -inv["export_power_w"]))
+            -inv["export_power_w"], schedule_mode(sched, now)))
+        if sched:
+            js = json.dumps(sched, sort_keys=True)
+            last = con.execute("SELECT schedule FROM schedules ORDER BY ts DESC LIMIT 1").fetchone()
+            if not last or last[0] != js:
+                con.execute("INSERT OR REPLACE INTO schedules VALUES (?,?)", (ts, js))
+                log.info("inverter schedule: %s", describe_schedule(sched))
         cutoff = ts - CFG["retention_days"] * 86400
         con.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
         con.execute("DELETE FROM plans WHERE ts < ?", (cutoff,))
+        # keep the schedule that was in force at the cutoff
+        con.execute("DELETE FROM schedules WHERE ts < (SELECT MAX(ts) FROM schedules "
+                    "WHERE ts < ?)", (cutoff,))
+
+def describe_schedule(s):
+    parts = []
+    if s["ems_mode"] != 0:
+        parts.append(f"EMS mode {s['ems_mode']} (not self-consumption)")
+    if s["forced_charge_on"]:
+        days = "" if s["forced_charge_valid_day"] == 1 else " (working days)"
+        parts += [f"forced charge {w['start']}-{w['end']} to {w['target_soc']}%{days}"
+                  for w in s["forced_charge"]]
+    if s["discharge_windows_on"]:
+        parts.append("discharge allowed " + (", ".join(
+            f"{w['start']}-{w['end']}" for w in s["discharge_windows"]) or "never"))
+    parts.append(f"SOC {s['min_soc_pct']:g}-{s['max_soc_pct']:g}%")
+    return "; ".join(parts)
 
 def save_plan(now, plan, why):
     blocks = [{"start": x["start"].isoformat(), "end": x["end"].isoformat(),
@@ -356,13 +447,19 @@ class Web(BaseHTTPRequestHandler):
             with db() as con:
                 rows = con.execute(
                     "SELECT ts, soc_pct, battery_w, planned_battery_w, planned_mode, "
-                    "price_sek, load_w, pv_w, grid_w FROM samples WHERE ts >= ? "
-                    "ORDER BY ts", (since,)).fetchall()
+                    "price_sek, load_w, pv_w, grid_w, schedule_mode FROM samples "
+                    "WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
                 plans = con.execute(
                     "SELECT ts, reason FROM plans WHERE ts >= ? ORDER BY ts",
                     (since,)).fetchall()
+                last = con.execute(
+                    "SELECT ts, schedule FROM schedules ORDER BY ts DESC LIMIT 1").fetchone()
+            sched = None
+            if last:
+                s = json.loads(last[1])
+                sched = {"since": last[0], "text": describe_schedule(s)}
             self.send(200, "application/json", json.dumps(
-                {"samples": rows, "plans": plans, "cfg": {
+                {"samples": rows, "plans": plans, "schedule": sched, "cfg": {
                     "min_soc": CFG["min_soc"], "max_soc": CFG["max_soc"],
                     "retention_days": CFG["retention_days"]}}).encode())
         elif u.path.endswith("/"):
@@ -433,7 +530,12 @@ def demo_data(now):
         t += SLOT
     inv = {"battery_soc_pct": 55.0, "load_power_w": 1600, "pv_power_w": 0,
            "export_power_w": -1600, "battery_power_w": 0,
-           "charging": False, "discharging": False}
+           "schedule": {"ems_mode": 0, "max_soc_pct": 100.0, "min_soc_pct": 5.0,
+                        "discharge_windows_on": True,
+                        "discharge_windows": [{"start": "07:00", "end": "20:00"}],
+                        "forced_charge_on": True, "forced_charge_valid_day": 1,
+                        "forced_charge": [{"start": "00:00", "end": "04:30",
+                                           "target_soc": 100}]}}
     return slots, inv
 
 def main():

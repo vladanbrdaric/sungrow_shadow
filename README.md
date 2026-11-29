@@ -20,11 +20,15 @@ Every 15 minutes the add-on stores a sample in its own SQLite database,
 `/data/shadow.db` (private to the add-on, removed when it is uninstalled):
 the battery power the inverter actually ran, the battery power the plan would
 have run at that moment (from the measured load and PV), SOC, price, load, PV
-and grid. Every new plan is stored too. Rows older than `retention_days`
+and grid. It also reads the manual schedule set in iSolarCloud (forced
+charging periods, allowed discharge windows, SOC limits) from the inverter's
+holding registers and stores which mode that schedule is in at each sample,
+plus every change to the schedule. Every new plan is stored too. Rows older than `retention_days`
 (default and minimum 90) are deleted.
 
 Open the add-on and click **Open Web UI** (or turn on **Show in sidebar**) to
-see both lines on one chart, with the planned mode as background bands, plus
+see both lines on one chart, with two strips above it, one for the inverter
+schedule and one for the plan, plus
 totals for the chosen range: kWh charged and discharged, how often the battery
 went the same direction as the plan, and an estimated grid cost for each.
 
