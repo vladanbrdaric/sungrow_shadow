@@ -27,7 +27,7 @@ Run:  python3 sungrow_shadow.py            # loop every 15 min + web page
 """
 import argparse, datetime as dt, json, logging, math, os, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 # ---------------------------------------------------------------- config ----
 CFG = {
@@ -44,7 +44,8 @@ CFG = {
     "capacity_kwh": 16.0,
     "min_soc": 0.10,
     "max_soc": 1.00,
-    "charge_kw": 2.5,           # gentle grid charging
+    "charge_kw": 2.5,           # gentle grid charging (the plan)
+    "forced_charge_kw": 9.0,    # what iSolarCloud forced charging really uses
     "round_trip_eff": 0.88,
     "assumed_load_kw": 1.5,     # average house load during the peak
     # Decisions
@@ -434,21 +435,78 @@ def save_plan(now, plan, why):
         con.execute("INSERT OR REPLACE INTO plans VALUES (?,?,?)",
                     (int(now.timestamp()), why, json.dumps(blocks)))
 
+# ------------------------------------------------------------- forecast -----
+def _charge_target(sched, t):
+    hhmm = t.strftime("%H:%M")
+    for w in sched["forced_charge"]:
+        if _in_window(hhmm, w):
+            return w["target_soc"]
+    return 100
+
+def forecast():
+    """Simulate the rest of the known price window twice from the current SOC:
+    once following the inverter schedule, once following the plan. No PV
+    forecast; the house is assumed to draw `assumed_load_kw` all the time.
+    Rows: [ts, price, plan_mode, sched_mode, plan_w, sched_w, plan_soc, sched_soc]."""
+    slots, inv, plan = STATE.get("slots"), STATE.get("inv"), STATE.get("plan")
+    if not slots or not inv:
+        return None
+    c, sched = CFG, inv.get("schedule")
+    cap, eh, load = c["capacity_kwh"], math.sqrt(c["round_trip_eff"]), c["assumed_load_kw"]
+
+    def step(mode, soc, lo, hi, chg_kw):
+        if mode == "charge":
+            kw = max(0.0, min(chg_kw, (hi - soc) / 100 * cap / (SLOT_H * eh)))
+            return kw, soc + kw * SLOT_H * eh / cap * 100
+        if mode in ("normal", "peak", "other"):
+            kw = max(0.0, min(load, (soc - lo) / 100 * cap * eh / SLOT_H))
+            return -kw, soc - kw * SLOT_H / eh / cap * 100
+        return 0.0, soc
+
+    now = dt.datetime.now().astimezone()
+    p_soc = s_soc = inv["battery_soc_pct"]
+    s_lo = sched["min_soc_pct"] if sched else c["min_soc"] * 100
+    s_hi = sched["max_soc_pct"] if sched else c["max_soc"] * 100
+    rows, tot = [], {"plan_cost": 0.0, "sched_cost": 0.0, "plan_kwh": 0.0, "sched_kwh": 0.0}
+    for t, spot in slots:
+        if t + SLOT <= now:
+            continue
+        price = buy_price(spot)
+        b = mode_at(plan, t) if plan else None
+        pm = ("peak" if b.get("peak") else b["mode"]) if b else "normal"
+        pkw, p_next = step(pm, p_soc, c["min_soc"] * 100, c["max_soc"] * 100, c["charge_kw"])
+        sm, skw, s_next = None, None, s_soc
+        if sched:
+            sm = schedule_mode(sched, t)
+            hi = min(s_hi, _charge_target(sched, t))
+            skw, s_next = step(sm, s_soc, s_lo, hi, c["forced_charge_kw"])
+        h = (t + SLOT - max(t, now)).total_seconds() / 3600     # first slot is partial
+        tot["plan_cost"] += max(0.0, load + pkw) * h * price
+        tot["plan_kwh"] += max(0.0, pkw) * h
+        if skw is not None:
+            tot["sched_cost"] += max(0.0, load + skw) * h * price
+            tot["sched_kwh"] += max(0.0, skw) * h
+        rows.append([int(max(t, now).timestamp()), round(price, 3), pm, sm,
+                     round(pkw * 1000), None if skw is None else round(skw * 1000),
+                     round(p_soc, 1), None if sched is None else round(s_soc, 1)])
+        p_soc, s_soc = p_next, s_next
+    end = int((slots[-1][0] + SLOT).timestamp())
+    return {"rows": rows, "end": end, "has_schedule": sched is not None,
+            "totals": {k: round(v, 2) for k, v in tot.items()}}
+
 # ------------------------------------------------------------- web page -----
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
 
 class Web(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
-        if u.path.endswith("/api/samples"):
-            q = parse_qs(u.query)
-            days = min(float(q.get("days", ["2"])[0]), CFG["retention_days"])
-            since = int(time.time() - days * 86400)
+        if u.path.endswith("/api/data"):
+            since = int(time.time() - CFG["retention_days"] * 86400)
             with db() as con:
                 rows = con.execute(
-                    "SELECT ts, soc_pct, battery_w, planned_battery_w, planned_mode, "
-                    "price_sek, load_w, pv_w, grid_w, schedule_mode FROM samples "
-                    "WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+                    "SELECT ts, round(soc_pct, 1), round(battery_w), round(planned_battery_w), "
+                    "planned_mode, price_sek, round(load_w), round(pv_w), round(grid_w), "
+                    "schedule_mode FROM samples WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
                 plans = con.execute(
                     "SELECT ts, reason FROM plans WHERE ts >= ? ORDER BY ts",
                     (since,)).fetchall()
@@ -459,8 +517,10 @@ class Web(BaseHTTPRequestHandler):
                 s = json.loads(last[1])
                 sched = {"since": last[0], "text": describe_schedule(s)}
             self.send(200, "application/json", json.dumps(
-                {"samples": rows, "plans": plans, "schedule": sched, "cfg": {
+                {"samples": rows, "plans": plans, "schedule": sched,
+                 "forecast": forecast(), "now": int(time.time()), "cfg": {
                     "min_soc": CFG["min_soc"], "max_soc": CFG["max_soc"],
+                    "assumed_load_kw": CFG["assumed_load_kw"],
                     "retention_days": CFG["retention_days"]}}).encode())
         elif u.path.endswith("/"):
             with open(PAGE, "rb") as f:
@@ -484,7 +544,7 @@ def start_web():
     log.info("web page on port %d", CFG["web_port"])
 
 # ----------------------------------------------------------------- main -----
-STATE = {"plan": None, "price_end": None, "why": ""}
+STATE = {"plan": None, "price_end": None, "why": "", "slots": None, "inv": None}
 
 def run_once(demo=False):
     now = dt.datetime.now().astimezone()
@@ -510,6 +570,7 @@ def run_once(demo=False):
     log.info("SOC %.0f%%  load %.0f W  PV %.0f W  grid %+.0f W  price %.2f SEK -> would: %s",
              inv["battery_soc_pct"], inv["load_power_w"], inv["pv_power_w"],
              -inv["export_power_w"], price_now, describe(b))
+    STATE.update(slots=slots, inv=inv)                # for the web page forecast
     push_to_ha(inv, b, price_now, slots, STATE["why"])
     save_sample(now, inv, price_now, b)
 

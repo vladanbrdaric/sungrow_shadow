@@ -3,117 +3,128 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Battery: actual vs plan</title>
+<title>Battery: your schedule vs plan</title>
 <style>
   :root {
     --bg: #fafafa; --panel: #fff; --text: #1c1c1c; --muted: #6b6b6b; --grid: #e6e6e6;
-    --actual: #1e6fd9; --planned: #e8710a; --soc: #0b8a6f; --price: #9a9a9a;
+    --yours: #1e6fd9; --plan: #e8710a; --price: #a0a0a0; --future: rgba(0,0,0,.025);
     --charge: #66bb6a; --hold: #b0b0b0; --normal: #ffcc80; --peak: #fb8c00; --other: #ab47bc;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #111; --panel: #1b1b1b; --text: #e8e8e8; --muted: #9a9a9a; --grid: #2c2c2c;
-      --actual: #5b9cff; --planned: #ff9a3d; --soc: #35c9a5; --price: #777;
+      --yours: #5b9cff; --plan: #ff9a3d; --price: #6f6f6f; --future: rgba(255,255,255,.03);
       --charge: #43a047; --hold: #5f5f5f; --normal: #8a6a3c; --peak: #e07b00; --other: #8e44ad;
     }
   }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 16px; background: var(--bg); color: var(--text);
          font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 6px; }
   h1 { font-size: 18px; font-weight: 600; margin: 0 auto 0 0; }
-  .ranges button { border: 1px solid var(--grid); background: var(--panel); color: var(--text);
-                   padding: 5px 11px; border-radius: 6px; cursor: pointer; font: inherit; }
-  .ranges button.on { border-color: var(--actual); color: var(--actual); font-weight: 600; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .hint button { border: 1px solid var(--grid); background: var(--panel); color: var(--text);
+                 padding: 3px 9px; border-radius: 6px; cursor: pointer; font: inherit; margin-left: 6px; }
+  .sched { font-size: 13px; color: var(--muted); margin-bottom: 12px; }
+  .sched b { color: var(--text); font-weight: 600; }
   .panel { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px;
-           padding: 12px 12px 6px; margin-bottom: 12px; position: relative; }
+           padding: 12px 12px 6px; margin-bottom: 12px; }
   .panel h2 { font-size: 13px; font-weight: 600; margin: 0 0 6px; color: var(--muted); }
   .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .legend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
   .legend i.dash { border-top-style: dashed; }
   .legend i.band { height: 10px; border: 0; border-radius: 2px; }
-  canvas { display: block; width: 100%; }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  canvas { display: block; width: 100%; cursor: grab; touch-action: none; }
+  canvas.drag { cursor: grabbing; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 12px; }
   .stat { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px; padding: 10px 12px; }
   .stat .k { font-size: 12px; color: var(--muted); }
-  .stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .v { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .v .y { color: var(--yours); } .stat .v .p { color: var(--plan); }
   .stat .s { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   #tip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--grid);
          border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.15);
-         display: none; z-index: 10; font-variant-numeric: tabular-nums; min-width: 190px; }
+         display: none; z-index: 10; font-variant-numeric: tabular-nums; min-width: 210px; }
   #tip b { display: block; margin-bottom: 4px; }
   #tip div { display: flex; justify-content: space-between; gap: 14px; }
-  #empty { padding: 40px; text-align: center; color: var(--muted); display: none; }
-  .sched { font-size: 13px; color: var(--muted); margin: -4px 0 12px; }
-  .sched b { color: var(--text); font-weight: 600; }
+  #tip .y { color: var(--yours); } #tip .p { color: var(--plan); }
   footer { font-size: 12px; color: var(--muted); }
 </style>
 </head>
 <body>
 <header>
-  <h1>Battery: actual vs plan</h1>
-  <div class="ranges">
-    <button data-days="1">24 h</button><button data-days="7" class="on">7 d</button><button data-days="30">30 d</button><button data-days="90">90 d</button>
-  </div>
+  <h1>Battery: your schedule vs plan</h1>
+  <span class="hint">Scroll to zoom, drag to move<button id="reset">Back to now</button></span>
 </header>
-
 <div class="sched" id="sched"></div>
 <div class="stats" id="stats"></div>
 
 <div class="panel">
   <h2>Battery power (kW): + charging, − discharging</h2>
   <div class="legend">
-    <span><i style="border-color:var(--actual)"></i>Actual (inverter)</span>
-    <span><i class="dash" style="border-color:var(--planned)"></i>Planned (shadow planner)</span>
+    <span><i style="border-color:var(--yours)"></i>Your schedule: actual before NOW, expected after</span>
+    <span><i style="border-color:var(--plan)"></i>Shadow plan</span>
+    <span><i class="dash" style="border-color:var(--muted)"></i>After NOW: expected</span>
   </div>
   <div class="legend">
-    <span style="margin-right:4px">Top strips, <b>Inverter</b> = your iSolarCloud schedule, <b>Plan</b> = shadow planner:</span>
     <span><i class="band" style="background:var(--charge)"></i>Forced charge</span>
     <span><i class="band" style="background:var(--hold)"></i>Hold (no discharge)</span>
     <span><i class="band" style="background:var(--normal)"></i>May discharge</span>
     <span><i class="band" style="background:var(--peak)"></i>Peak (plan)</span>
   </div>
-  <canvas id="power" height="320"></canvas>
-  <div id="empty">No data yet. The add-on saves a sample every 15 minutes.</div>
+  <canvas id="power" height="340"></canvas>
 </div>
 
 <div class="panel">
-  <h2>State of charge and price</h2>
+  <h2>State of charge (%) and price (SEK/kWh)</h2>
   <div class="legend">
-    <span><i style="border-color:var(--soc)"></i>SOC % (left)</span>
-    <span><i style="border-color:var(--price)"></i>Price SEK/kWh (right)</span>
+    <span><i style="border-color:var(--yours)"></i>SOC, your schedule</span>
+    <span><i style="border-color:var(--plan)"></i>SOC, shadow plan</span>
+    <span><i style="border-color:var(--price)"></i>Price (right axis)</span>
   </div>
-  <canvas id="soc" height="200"></canvas>
+  <canvas id="soc" height="220"></canvas>
 </div>
 
 <footer id="foot"></footer>
 <div id="tip"></div>
 
 <script>
-const GAP = 40 * 60;            // seconds without a sample before the line breaks
-const STEP = 15 * 60;           // one sample covers 15 minutes
-let days = 7, data = null, hoverTs = null;
+const GAP = 40 * 60, STEP = 15 * 60;
+// history sample: [ts, soc, battery_w, planned_w, plan_mode, price, load_w, pv_w, grid_w, sched_mode]
+// forecast row:   [ts, price, plan_mode, sched_mode, plan_w, sched_w, plan_soc, sched_soc]
+let data = null, view = null, hoverTs = null;
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const MODE = { charge: "Forced charge", hold: "Hold (no discharge)", normal: "May discharge",
                peak: "May discharge (peak)", other: "Other EMS mode" };
 
-document.querySelectorAll(".ranges button").forEach(b => b.onclick = () => {
-  document.querySelectorAll(".ranges button").forEach(x => x.classList.toggle("on", x === b));
-  days = +b.dataset.days; load();
-});
-
 async function load() {
-  const r = await fetch("api/samples?days=" + days, { cache: "no-store" });
+  const r = await fetch("api/data", { cache: "no-store" });
   data = await r.json();
-  stats(); draw();
+  if (!view) resetView();
+  info(); draw();
 }
+function bounds() {
+  const now = data.now, f = data.forecast;
+  const lo = data.samples.length ? Math.min(data.samples[0][0], now - 86400) : now - 86400;
+  const hi = f ? Math.max(f.end, now + 3600) : now + 12 * 3600;
+  return [lo, hi];
+}
+function resetView() {
+  const [, hi] = bounds();
+  view = [data.now - 24 * 3600, hi];
+}
+document.getElementById("reset").onclick = () => { resetView(); draw(); };
 
 // ---- chart helpers ---------------------------------------------------------
-function setup(cv, T = 8) {
+function setup(cv, T) {
   const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.getAttribute("height");
   cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { g, w, h, L: 60, R: 48, T, B: 24 };
+  const c = { g, w, h, L: 60, R: 48, T, B: 24 };
+  const [t0, t1] = view;
+  c.x = ts => c.L + (ts - t0) / (t1 - t0) * (c.w - c.L - c.R);
+  c.t = px => t0 + (px - c.L) / (c.w - c.L - c.R) * (t1 - t0);
+  return c;
 }
 function niceTicks(lo, hi, n) {
   const span = hi - lo || 1, step0 = span / n, mag = 10 ** Math.floor(Math.log10(step0));
@@ -121,24 +132,27 @@ function niceTicks(lo, hi, n) {
   const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toFixed(6));
   return out;
 }
-function frame(c, t0, t1) {
-  c.x = ts => c.L + (ts - t0) / (t1 - t0) * (c.w - c.L - c.R);
-  c.t = px => t0 + (px - c.L) / (c.w - c.L - c.R) * (t1 - t0);
-}
 function yScale(c, lo, hi) { return v => c.T + (1 - (v - lo) / (hi - lo)) * (c.h - c.T - c.B); }
-function xAxis(c, t0, t1) {
-  const g = c.g, spanH = (t1 - t0) / 3600;
-  const stepH = spanH <= 30 ? 3 : spanH <= 8 * 24 ? 24 : spanH <= 31 * 24 ? 24 * 3 : 24 * 7;
-  g.fillStyle = css("--muted"); g.font = "11px system-ui"; g.textAlign = "center";
+function clip(c) { c.g.save(); c.g.beginPath(); c.g.rect(c.L, 0, c.w - c.L - c.R, c.h); c.g.clip(); }
+function xAxis(c) {
+  const g = c.g, [t0, t1] = view, spanH = (t1 - t0) / 3600;
+  const stepH = [1, 2, 3, 6, 12, 24, 48, 24 * 7].find(s => spanH / s <= 12) || 24 * 14;
+  g.font = "11px system-ui"; g.textAlign = "center";
   const d = new Date(t0 * 1000); d.setMinutes(0, 0, 0);
-  if (stepH >= 24) d.setHours(0); else d.setHours(Math.ceil(d.getHours() / stepH) * stepH);
-  for (; d.getTime() / 1000 <= t1; stepH >= 24 ? d.setDate(d.getDate() + stepH / 24) : d.setHours(d.getHours() + stepH)) {
-    const ts = d.getTime() / 1000; if (ts < t0) continue;
-    const x = c.x(ts);
-    g.strokeStyle = css("--grid"); g.beginPath(); g.moveTo(x, c.T); g.lineTo(x, c.h - c.B); g.stroke();
-    const lab = stepH >= 24 ? d.toLocaleDateString(undefined, { weekday: spanH <= 8 * 24 ? "short" : undefined, day: "numeric", month: "short" })
-                            : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-    g.fillText(lab, x, c.h - 6);
+  if (stepH >= 24) d.setHours(0, 0, 0, 0); else d.setHours(Math.floor(d.getHours() / stepH) * stepH);
+  for (let guard = 0; d.getTime() / 1000 <= t1 && guard < 400; guard++) {
+    const ts = d.getTime() / 1000;
+    if (ts >= t0) {
+      const x = c.x(ts), midnight = d.getHours() === 0;
+      g.strokeStyle = css("--grid"); g.lineWidth = midnight && stepH < 24 ? 2 : 1;
+      g.beginPath(); g.moveTo(x, c.T); g.lineTo(x, c.h - c.B); g.stroke(); g.lineWidth = 1;
+      g.fillStyle = css(midnight && stepH < 24 ? "--text" : "--muted");
+      const lab = stepH >= 24 || midnight
+        ? d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })
+        : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+      g.fillText(lab, x, c.h - 6);
+    }
+    if (stepH >= 24) d.setDate(d.getDate() + stepH / 24); else d.setHours(d.getHours() + stepH);
   }
 }
 function yAxis(c, ticks, y, side, fmt) {
@@ -150,24 +164,26 @@ function yAxis(c, ticks, y, side, fmt) {
     g.fillText(fmt(v), side === "L" ? c.L - 6 : c.w - c.R + 6, yy + 4);
   }
 }
-function stepLine(c, rows, col, y, color, dash) {
-  const g = c.g; g.strokeStyle = color; g.lineWidth = 1.8; g.setLineDash(dash || []);
+// pts: [[ts, value], ...]; each value holds until the next point (max STEP), or until `until`.
+function stepLine(c, pts, y, color, dash, until) {
+  const g = c.g; g.strokeStyle = color; g.lineWidth = 2; g.setLineDash(dash || []);
   g.beginPath(); let prev = null;
-  for (const r of rows) {
-    const v = r[col]; if (v == null) { prev = null; continue; }
-    const x = c.x(r[0]), yy = y(v);
-    if (prev && r[0] - prev[0] <= GAP) { g.lineTo(x, y(prev[col])); g.lineTo(x, yy); }
-    else { if (prev) g.lineTo(c.x(prev[0] + STEP), y(prev[col])); g.moveTo(x, yy); }
-    prev = r;
+  for (const [ts, v] of pts) {
+    if (v == null) { if (prev) g.lineTo(c.x(prev[0] + STEP), y(prev[1])); prev = null; continue; }
+    const x = c.x(ts), yy = y(v);
+    if (prev && ts - prev[0] <= GAP) { g.lineTo(x, y(prev[1])); g.lineTo(x, yy); }
+    else { if (prev) g.lineTo(c.x(prev[0] + STEP), y(prev[1])); g.moveTo(x, yy); }
+    prev = [ts, v];
   }
-  if (prev) g.lineTo(c.x(Math.min(prev[0] + STEP, Date.now() / 1000)), y(prev[col]));
+  if (prev) g.lineTo(c.x(until != null ? until : prev[0] + STEP), y(prev[1]));
   g.stroke(); g.setLineDash([]);
 }
-function strip(c, rows, col, y, h, label) {
-  // One coloured row per mode; consecutive samples with the same mode merge.
+function strip(c, segs, y, h, label) {
+  // segs: [[ts, mode], ...] already sorted; consecutive equal modes merge.
   const g = c.g, cols = { charge: "--charge", hold: "--hold", normal: "--normal", peak: "--peak", other: "--other" };
   g.fillStyle = css("--muted"); g.font = "11px system-ui"; g.textAlign = "right";
-  g.fillText(label, c.L - 6, y + h - 2);
+  g.fillText(label, c.L - 6, y + h - 3);
+  clip(c);
   let start = null, mode = null, end = null;
   const flush = () => {
     if (start != null && cols[mode]) {
@@ -175,137 +191,201 @@ function strip(c, rows, col, y, h, label) {
       g.fillRect(Math.round(c.x(start)), y, Math.round(c.x(end)) - Math.round(c.x(start)), h);
     }
   };
-  rows.forEach((r, i) => {
-    const next = rows[i + 1], e = next && next[0] - r[0] <= GAP ? next[0] : r[0] + STEP;
-    if (r[col] === mode && r[0] === end) { end = e; return; }
-    flush(); start = r[0]; mode = r[col]; end = e;
+  segs.forEach(([ts, m, e]) => {
+    if (m === mode && ts <= end + 1) { end = Math.max(end, e); return; }
+    flush(); start = ts; mode = m; end = e;
   });
-  flush();
+  flush(); g.restore();
+}
+function nowLine(c, label) {
+  const g = c.g, x = c.x(data.now);
+  if (x < c.L || x > c.w - c.R) return;
+  g.fillStyle = css("--future"); g.fillRect(x, c.T, c.w - c.R - x, c.h - c.T - c.B);
+  g.strokeStyle = css("--muted"); g.lineWidth = 1.5; g.setLineDash([3, 4]);
+  g.beginPath(); g.moveTo(x, 0); g.lineTo(x, c.h - c.B); g.stroke(); g.setLineDash([]); g.lineWidth = 1;
+  if (label) {
+    g.font = "bold 11px system-ui"; g.textAlign = "center";
+    const w = g.measureText("NOW").width + 10;
+    g.fillStyle = css("--panel"); g.fillRect(x - w / 2, c.T - 14, w, 13);
+    g.fillStyle = css("--muted"); g.fillText("NOW", x, c.T - 4);
+  }
 }
 function crosshair(c) {
   if (hoverTs == null) return;
   const x = c.x(hoverTs); if (x < c.L || x > c.w - c.R) return;
-  c.g.strokeStyle = css("--muted"); c.g.setLineDash([3, 3]); c.g.beginPath();
-  c.g.moveTo(x, c.T); c.g.lineTo(x, c.h - c.B); c.g.stroke(); c.g.setLineDash([]);
+  c.g.strokeStyle = css("--text"); c.g.globalAlpha = .35; c.g.beginPath();
+  c.g.moveTo(x, c.T); c.g.lineTo(x, c.h - c.B); c.g.stroke(); c.g.globalAlpha = 1;
+}
+// strip segments from history samples (stop at NOW) and forecast rows
+function segments(hist, hcol, fc, fcol) {
+  const out = [], now = data.now;
+  hist.forEach((r, i) => {
+    if (!r[hcol]) return;
+    const next = hist[i + 1];
+    const e = Math.min(next && next[0] - r[0] <= GAP ? next[0] : r[0] + STEP, now);
+    if (e > r[0]) out.push([r[0], r[hcol], e]);
+  });
+  fc.forEach((r, i) => { if (r[fcol]) out.push([r[0], r[fcol], i + 1 < fc.length ? fc[i + 1][0] : data.forecast.end]); });
+  return out;
 }
 
 // ---- drawing ---------------------------------------------------------------
 const charts = {};
 function draw() {
-  const rows = data ? data.samples : [];
-  document.getElementById("empty").style.display = rows.length ? "none" : "block";
-  document.getElementById("power").style.display = rows.length ? "block" : "none";
-  const t1 = Date.now() / 1000, t0 = t1 - days * 86400;
+  if (!data) return;
+  const [t0, t1] = view, H = data.samples, F = data.forecast ? data.forecast.rows : [];
+  const fEnd = data.forecast ? data.forecast.end : null;
+  const hv = H.filter(r => r[0] >= t0 - STEP && r[0] <= t1);
+  const fv = F.filter(r => r[0] <= t1);
 
-  // Power panel
-  const p = charts.power = setup(document.getElementById("power"), 44); frame(p, t0, t1);
+  // --- power
+  const p = charts.power = setup(document.getElementById("power"), 58);
   let lo = 0, hi = 0;
-  for (const r of rows) for (const v of [r[2], r[3]]) if (v != null) { lo = Math.min(lo, v / 1000); hi = Math.max(hi, v / 1000); }
+  for (const r of hv) for (const v of [r[2], r[3]]) if (v != null) { lo = Math.min(lo, v / 1000); hi = Math.max(hi, v / 1000); }
+  for (const r of fv) for (const v of [r[4], r[5]]) if (v != null) { lo = Math.min(lo, v / 1000); hi = Math.max(hi, v / 1000); }
   lo = Math.floor(lo - 0.3); hi = Math.ceil(hi + 0.3);
   const py = yScale(p, lo, hi);
-  strip(p, rows, 9, 4, 14, "Inverter");
-  strip(p, rows, 4, 22, 14, "Plan");
+  nowLine(p, true);
+  strip(p, segments(H, 9, F, 3), 4, 14, "Yours");
+  strip(p, segments(H, 4, F, 2), 22, 14, "Plan");
   yAxis(p, niceTicks(lo, hi, 6), py, "L", v => v.toFixed(v % 1 ? 1 : 0));
-  xAxis(p, t0, t1);
+  xAxis(p);
+  clip(p);
   p.g.strokeStyle = css("--muted"); p.g.beginPath(); p.g.moveTo(p.L, py(0)); p.g.lineTo(p.w - p.R, py(0)); p.g.stroke();
-  const kw = rows.map(r => [r[0], null, r[2] == null ? null : r[2] / 1000, r[3] == null ? null : r[3] / 1000]);
-  stepLine(p, kw, 2, py, css("--actual"));
-  stepLine(p, kw, 3, py, css("--planned"), [6, 4]);
+  stepLine(p, hv.map(r => [r[0], r[3] / 1000]), py, css("--plan"), null, data.now);
+  stepLine(p, hv.map(r => [r[0], r[2] / 1000]), py, css("--yours"), null, data.now);
+  stepLine(p, fv.map(r => [r[0], r[4] / 1000]), py, css("--plan"), [6, 4], fEnd);
+  stepLine(p, fv.map(r => [r[0], r[5] == null ? null : r[5] / 1000]), py, css("--yours"), [6, 4], fEnd);
+  p.g.restore();
   crosshair(p);
 
-  // SOC and price panel
-  const s = charts.soc = setup(document.getElementById("soc")); frame(s, t0, t1);
+  // --- SOC and price
+  const s = charts.soc = setup(document.getElementById("soc"), 16);
   const sy = yScale(s, 0, 100);
-  let pmax = 0; for (const r of rows) if (r[5] != null) pmax = Math.max(pmax, r[5]);
+  let pmax = 0;
+  for (const r of hv) if (r[5] != null) pmax = Math.max(pmax, r[5]);
+  for (const r of fv) pmax = Math.max(pmax, r[1]);
   pmax = Math.max(1, Math.ceil(pmax * 2) / 2);
   const ry = yScale(s, 0, pmax);
+  nowLine(s, true);
   yAxis(s, [0, 25, 50, 75, 100], sy, "L", v => v + "%");
   yAxis(s, niceTicks(0, pmax, 4), ry, "R", v => v.toFixed(1));
-  xAxis(s, t0, t1);
-  if (data) {
-    const lim = data.cfg;
-    s.g.strokeStyle = css("--soc"); s.g.globalAlpha = .35; s.g.setLineDash([2, 3]);
-    for (const v of [lim.min_soc * 100, lim.max_soc * 100]) { s.g.beginPath(); s.g.moveTo(s.L, sy(v)); s.g.lineTo(s.w - s.R, sy(v)); s.g.stroke(); }
-    s.g.globalAlpha = 1; s.g.setLineDash([]);
-  }
-  stepLine(s, rows, 5, ry, css("--price"));
-  stepLine(s, rows, 1, sy, css("--soc"));
+  xAxis(s);
+  clip(s);
+  stepLine(s, hv.map(r => [r[0], r[5]]), ry, css("--price"), null, data.now);
+  stepLine(s, fv.map(r => [r[0], r[1]]), ry, css("--price"), null, fEnd);
+  stepLine(s, hv.map(r => [r[0], r[1]]), sy, css("--yours"), null, data.now);
+  stepLine(s, fv.map(r => [r[0], r[6]]), sy, css("--plan"), [6, 4], fEnd);
+  stepLine(s, fv.map(r => [r[0], r[7]]), sy, css("--yours"), [6, 4], fEnd);
+  s.g.restore();
   crosshair(s);
+  stats();
 }
 
-// ---- summary ---------------------------------------------------------------
+// ---- text ------------------------------------------------------------------
+const f = (v, d = 1) => v.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+const hm = ts => new Date(ts * 1000).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" });
+function info() {
+  document.getElementById("sched").innerHTML = data.schedule
+    ? `<b>Your inverter schedule:</b> ${data.schedule.text}`
+    : "Your inverter schedule has not been read yet.";
+  const fc = data.forecast;
+  document.getElementById("foot").textContent =
+    `${data.samples.length} saved samples, kept ${data.cfg.retention_days} days. ` +
+    (fc ? `Expected part runs to ${hm(fc.end)} (end of published prices), no PV forecast, house load assumed ${data.cfg.assumed_load_kw} kW.`
+        : "No forecast yet: the add-on has not completed a run since it started.");
+}
 function stats() {
-  const rows = data.samples, h = STEP / 3600;
-  let ac = 0, ad = 0, pc = 0, pd = 0, absDiff = 0, n = 0, agree = 0, costA = 0, costP = 0, sm = 0, sn = 0;
-  const dir = w => w > 200 ? 1 : w < -200 ? -1 : 0;
-  for (const r of rows) {
-    const a = r[2] / 1000, p = r[3] / 1000;
-    if (a > 0) ac += a * h; else ad -= a * h;
-    if (p > 0) pc += p * h; else pd -= p * h;
-    absDiff += Math.abs(a - p); n++;
-    if (dir(r[2]) === dir(r[3])) agree++;
+  const [t0, t1] = view, h = STEP / 3600, items = [];
+  const fc = data.forecast;
+  if (fc && fc.has_schedule) {
+    const t = fc.totals, d = t.sched_cost - t.plan_cost;
+    items.push(["Expected grid cost until " + hm(fc.end),
+      `<span class="y">${f(t.sched_cost, 0)}</span> / <span class="p">${f(t.plan_cost, 0)}</span> SEK`,
+      d > 0.5 ? `plan saves ${f(d, 0)} SEK` : d < -0.5 ? `your schedule saves ${f(-d, 0)} SEK` : "about the same"]);
+    items.push(["Expected charging from grid",
+      `<span class="y">${f(t.sched_kwh)}</span> / <span class="p">${f(t.plan_kwh)}</span> kWh`, "yours / plan"]);
+  }
+  const hv = data.samples.filter(r => r[0] >= t0 && r[0] <= t1);
+  let sm = 0, sn = 0, costA = 0, costP = 0;
+  for (const r of hv) {
     if (r[9]) { sn++; if (r[9] === (r[4] === "peak" ? "normal" : r[4])) sm++; }
-    // Grid energy cost: what you bought (actual) vs what the plan would buy.
-    // The plan's grid draw = actual grid draw + (planned - actual battery power).
     if (r[5] != null && r[8] != null) {
       costA += Math.max(0, r[8] / 1000) * h * r[5];
       costP += Math.max(0, (r[8] + r[3] - r[2]) / 1000) * h * r[5];
     }
   }
-  const f = (v, d = 1) => v.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
-  const items = n ? [
-    ["Charged into battery", f(ac) + " kWh", "plan: " + f(pc) + " kWh"],
-    ["Discharged from battery", f(ad) + " kWh", "plan: " + f(pd) + " kWh"],
-    ["Inverter schedule = plan", sn ? f(sm / sn * 100, 0) + " %" : "–", sn ? "of the time" : "no schedule saved yet"],
-    ["Battery same direction as plan", f(agree / n * 100, 0) + " %", "of " + n + " samples"],
-    ["Average difference", f(absDiff / n, 2) + " kW", "actual vs planned"],
-    ["Grid cost (estimate)", f(costA, 0) + " SEK", "plan: " + f(costP, 0) + " SEK"],
-  ] : [];
-  document.getElementById("sched").innerHTML = data.schedule
-    ? `<b>Inverter schedule now:</b> ${data.schedule.text} <span>(since ${new Date(data.schedule.since * 1000).toLocaleString()})</span>`
-    : "Inverter schedule not read yet.";
+  if (sn) items.push(["Same mode as plan (history in view)", f(sm / sn * 100, 0) + " %", `${sn} samples`]);
+  if (hv.length) items.push(["Grid cost (history in view)",
+    `<span class="y">${f(costA, 0)}</span> / <span class="p">${f(costP, 0)}</span> SEK`, "actual / plan estimate"]);
   document.getElementById("stats").innerHTML = items.map(([k, v, s]) =>
     `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
-  const last = rows[rows.length - 1];
-  document.getElementById("foot").textContent = n
-    ? `${n} samples in range · last ${new Date(last[0] * 1000).toLocaleString()} · kept ${data.cfg.retention_days} days · ${data.plans.length} new plan(s) in range`
-    : "";
 }
 
-// ---- hover -----------------------------------------------------------------
+// ---- interaction -----------------------------------------------------------
 const tip = document.getElementById("tip");
-function nearest(ts) {
-  const rows = data.samples; let best = null;
-  for (const r of rows) if (r[0] <= ts && ts - r[0] <= STEP) best = r;
-  return best;
+function clampView(a, b) {
+  const [lo, hi] = bounds(), span = Math.min(Math.max(b - a, 3 * 3600), hi - lo);
+  a = Math.max(lo, Math.min(a, hi - span));
+  return [a, a + span];
+}
+function showTip(e, ts) {
+  const kw = w => w == null ? "–" : (w / 1000).toFixed(2) + " kW";
+  let html = null;
+  if (ts <= data.now) {
+    let r = null; for (const x of data.samples) if (x[0] <= ts && ts - x[0] <= STEP) r = x;
+    if (r) html = `<b>${hm(r[0])} · measured</b>
+      <div><span class="y">Your schedule</span><span>${MODE[r[9]] || "–"}</span></div>
+      <div><span class="p">Plan</span><span>${MODE[r[4]] || r[4]}</span></div>
+      <div><span class="y">Battery, actual</span><span>${kw(r[2])}</span></div>
+      <div><span class="p">Battery, plan</span><span>${kw(r[3])}</span></div>
+      <div><span>SOC</span><span>${f(r[1], 0)} %</span></div>
+      <div><span>Price</span><span>${f(r[5], 2)} SEK</span></div>
+      <div><span>Load / PV</span><span>${f(r[6] / 1000)} / ${f(r[7] / 1000)} kW</span></div>
+      <div><span>Grid</span><span>${kw(r[8])}</span></div>`;
+  } else if (data.forecast) {
+    let r = null; for (const x of data.forecast.rows) if (x[0] <= ts) r = x;
+    if (r && ts < data.forecast.end) html = `<b>${hm(r[0])} · expected</b>
+      <div><span class="y">Your schedule</span><span>${MODE[r[3]] || "–"}</span></div>
+      <div><span class="p">Plan</span><span>${MODE[r[2]]}</span></div>
+      <div><span class="y">Battery, yours</span><span>${kw(r[5])}</span></div>
+      <div><span class="p">Battery, plan</span><span>${kw(r[4])}</span></div>
+      <div><span class="y">SOC, yours</span><span>${r[7] == null ? "–" : f(r[7], 0) + " %"}</span></div>
+      <div><span class="p">SOC, plan</span><span>${f(r[6], 0)} %</span></div>
+      <div><span>Price</span><span>${f(r[1], 2)} SEK</span></div>`;
+  }
+  if (!html) { tip.style.display = "none"; return; }
+  tip.innerHTML = html; tip.style.display = "block";
+  const x = e.clientX + 16, w = tip.offsetWidth;
+  tip.style.left = (x + w > innerWidth ? e.clientX - w - 16 : x) + "px";
+  tip.style.top = Math.min(e.clientY + 12, innerHeight - tip.offsetHeight - 8) + "px";
 }
 for (const id of ["power", "soc"]) {
   const cv = document.getElementById(id);
-  cv.onmousemove = e => {
+  let drag = null;
+  cv.addEventListener("wheel", e => {
+    if (!data) return; e.preventDefault();
+    const c = charts[id], at = c.t(e.offsetX), k = e.deltaY > 0 ? 1.25 : 0.8;
+    view = clampView(at - (at - view[0]) * k, at + (view[1] - at) * k);
+    hoverTs = at; draw(); showTip(e, at);
+  }, { passive: false });
+  cv.addEventListener("pointerdown", e => {
+    drag = { x: e.clientX, v: view.slice() }; cv.setPointerCapture(e.pointerId); cv.classList.add("drag");
+  });
+  cv.addEventListener("pointerup", e => { drag = null; cv.classList.remove("drag"); });
+  cv.addEventListener("pointermove", e => {
     if (!data || !charts[id]) return;
-    const rect = cv.getBoundingClientRect(); hoverTs = charts[id].t(e.clientX - rect.left);
-    const r = nearest(hoverTs); draw();
-    if (!r) { tip.style.display = "none"; return; }
-    const kw = w => (w / 1000).toFixed(2) + " kW";
-    tip.innerHTML = `<b>${new Date(r[0] * 1000).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</b>
-      <div><span>Inverter schedule</span><span>${MODE[r[9]] || "–"}</span></div>
-      <div><span>Plan</span><span>${MODE[r[4]] || r[4]}</span></div>
-      <div><span>Actual battery</span><span>${kw(r[2])}</span></div>
-      <div><span>Planned battery</span><span>${kw(r[3])}</span></div>
-      <div><span>Difference</span><span>${kw(r[2] - r[3])}</span></div>
-      <div><span>SOC</span><span>${r[1].toFixed(0)} %</span></div>
-      <div><span>Price</span><span>${r[5].toFixed(2)} SEK</span></div>
-      <div><span>Load / PV</span><span>${(r[6] / 1000).toFixed(1)} / ${(r[7] / 1000).toFixed(1)} kW</span></div>
-      <div><span>Grid</span><span>${kw(r[8])}</span></div>`;
-    tip.style.display = "block";
-    const x = e.clientX + 16, w = tip.offsetWidth;
-    tip.style.left = (x + w > innerWidth ? e.clientX - w - 16 : x) + "px";
-    tip.style.top = Math.min(e.clientY + 12, innerHeight - tip.offsetHeight - 8) + "px";
-  };
-  cv.onmouseleave = () => { hoverTs = null; tip.style.display = "none"; draw(); };
+    const c = charts[id];
+    if (drag) {
+      const dt = (drag.x - e.clientX) / (c.w - c.L - c.R) * (drag.v[1] - drag.v[0]);
+      view = clampView(drag.v[0] + dt, drag.v[1] + dt); tip.style.display = "none"; hoverTs = null; draw(); return;
+    }
+    hoverTs = c.t(e.offsetX); draw(); showTip(e, hoverTs);
+  });
+  cv.addEventListener("pointerleave", () => { if (!drag) { hoverTs = null; tip.style.display = "none"; draw(); } });
+  cv.addEventListener("dblclick", () => { resetView(); draw(); });
 }
-
-addEventListener("resize", () => data && draw());
+addEventListener("resize", draw);
 setInterval(load, 5 * 60 * 1000);
 load();
 </script>

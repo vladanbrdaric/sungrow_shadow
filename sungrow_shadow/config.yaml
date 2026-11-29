@@ -1,5 +1,5 @@
 name: Sungrow Shadow Planner
-version: "0.4.1"
+version: "0.5.0"
 slug: sungrow_shadow
 description: 'Read-only block planner for Sungrow SH10RT: cheap-night charge, cover
   the price peak'
@@ -30,6 +30,7 @@ options:
   round_trip_eff: 0.88
   assumed_load_kw: 1.5
   charge_kw: 2.5
+  forced_charge_kw: 9.0
   min_spread_sek: 0.1
   min_block_hours: 1.0
   retention_days: 90
@@ -48,6 +49,7 @@ schema:
   round_trip_eff: float(0.5,1)
   assumed_load_kw: float
   charge_kw: float(0.5,10)
+  forced_charge_kw: float(0.5,15)
   min_spread_sek: float(0,2)
   min_block_hours: float(0.25,6)
   retention_days: int(90,3650)

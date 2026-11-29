@@ -26,11 +26,19 @@ holding registers and stores which mode that schedule is in at each sample,
 plus every change to the schedule. Every new plan is stored too. Rows older than `retention_days`
 (default and minimum 90) are deleted.
 
-Open the add-on and click **Open Web UI** (or turn on **Show in sidebar**) to
-see both lines on one chart, with two strips above it, one for the inverter
-schedule and one for the plan, plus
-totals for the chosen range: kWh charged and discharged, how often the battery
-went the same direction as the plan, and an estimated grid cost for each.
+Open the add-on and click **Open Web UI** (or turn on **Show in sidebar**).
+The page is one timeline with a dotted NOW line: measured history on the
+left, and on the right both schedules simulated from the current SOC to the
+end of the published prices. Your inverter schedule is blue and the plan is
+orange: battery power, SOC and a mode strip for each. Scroll to zoom and drag
+to move through the stored history. The cards show the expected grid cost and
+grid charging of each schedule, and for the history in view how often the modes
+matched and the actual vs plan grid cost.
+
+The forecast has no PV forecast and assumes the house draws `assumed_load_kw`.
+Forced charging is simulated at `forced_charge_kw` (what iSolarCloud forced
+charging really uses; it has no power setting) up to the target SOC, and the
+plan at `charge_kw`.
 
 `dashboard.yaml` is a ready-made dashboard: plan table, price chart coloured by
 planned mode (needs `apexcharts-card` from HACS) and a 48-hour history.
