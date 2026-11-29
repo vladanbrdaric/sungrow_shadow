@@ -1,0 +1,115 @@
+# Home Assistant dashboard for the Sungrow Shadow Planner.
+# Add it: Settings -> Dashboards -> Add dashboard -> open it -> pencil ->
+# three dots -> Raw configuration editor -> paste this.
+# The price chart needs "apexcharts-card" from HACS (Frontend). The rest is built in.
+title: Battery plan
+views:
+  - title: Battery plan
+    path: battery-plan
+    cards:
+      - type: tile
+        entity: sensor.sungrow_shadow_mode
+        name: Planner says now
+        vertical: false
+
+      - type: markdown
+        title: Plan
+        content: |
+          {% set m = 'sensor.sungrow_shadow_mode' %}
+          **Now:** {{ state_attr(m, 'description') }}
+          {% if state_attr(m, 'next_change') %}
+          **Next:** {{ state_attr(m, 'next_mode') }} at {{ as_timestamp(state_attr(m, 'next_change')) | timestamp_custom('%a %H:%M') }}
+          {% endif %}
+
+          _{{ state_attr(m, 'reason') }}_
+
+          | From | To | Mode | Avg price |
+          |---|---|---|---|
+          {% for b in state_attr(m, 'plan') or [] -%}
+          | {{ as_timestamp(b.start) | timestamp_custom('%a %H:%M') }} | {{ as_timestamp(b.end) | timestamp_custom('%a %H:%M') }} | {{ {'charge': '🔌 Charge', 'hold': '⏸️ Hold', 'normal': '🏠 Normal'}[b.mode] }}{{ ' (peak)' if b.peak }} | {{ b.avg_price }} kr |
+          {% endfor %}
+
+      - type: custom:apexcharts-card
+        header:
+          show: true
+          title: Price and planned battery mode
+        graph_span: 48h
+        span:
+          start: hour
+        now:
+          show: true
+          label: Now
+        yaxis:
+          - decimals: 2
+        series:
+          - entity: sensor.sungrow_shadow_price
+            name: Charge
+            type: column
+            color: "#43a047"
+            data_generator: |
+              const plan = hass.states['sensor.sungrow_shadow_mode'].attributes.plan || [];
+              const want = 'charge';
+              const modeAt = (t) => {
+                const b = plan.find(b => t >= new Date(b.start) && t < new Date(b.end));
+                return b ? (b.peak ? 'peak' : b.mode) : 'normal';
+              };
+              return (entity.attributes.prices || []).map(p => {
+                const t = new Date(p[0]);
+                return [t.getTime(), modeAt(t) === want ? p[1] : null];
+              });
+          - entity: sensor.sungrow_shadow_price
+            name: Hold
+            type: column
+            color: "#9e9e9e"
+            data_generator: |
+              const plan = hass.states['sensor.sungrow_shadow_mode'].attributes.plan || [];
+              const want = 'hold';
+              const modeAt = (t) => {
+                const b = plan.find(b => t >= new Date(b.start) && t < new Date(b.end));
+                return b ? (b.peak ? 'peak' : b.mode) : 'normal';
+              };
+              return (entity.attributes.prices || []).map(p => {
+                const t = new Date(p[0]);
+                return [t.getTime(), modeAt(t) === want ? p[1] : null];
+              });
+          - entity: sensor.sungrow_shadow_price
+            name: Battery covers house
+            type: column
+            color: "#fb8c00"
+            data_generator: |
+              const plan = hass.states['sensor.sungrow_shadow_mode'].attributes.plan || [];
+              const want = 'peak';
+              const modeAt = (t) => {
+                const b = plan.find(b => t >= new Date(b.start) && t < new Date(b.end));
+                return b ? (b.peak ? 'peak' : b.mode) : 'normal';
+              };
+              return (entity.attributes.prices || []).map(p => {
+                const t = new Date(p[0]);
+                return [t.getTime(), modeAt(t) === want ? p[1] : null];
+              });
+          - entity: sensor.sungrow_shadow_price
+            name: Normal
+            type: column
+            color: "#64b5f6"
+            data_generator: |
+              const plan = hass.states['sensor.sungrow_shadow_mode'].attributes.plan || [];
+              const want = 'normal';
+              const modeAt = (t) => {
+                const b = plan.find(b => t >= new Date(b.start) && t < new Date(b.end));
+                return b ? (b.peak ? 'peak' : b.mode) : 'normal';
+              };
+              return (entity.attributes.prices || []).map(p => {
+                const t = new Date(p[0]);
+                return [t.getTime(), modeAt(t) === want ? p[1] : null];
+              });
+
+      - type: history-graph
+        title: Last 48 hours
+        hours_to_show: 48
+        entities:
+          - entity: sensor.sungrow_shadow_mode
+            name: Planned mode
+          - entity: sensor.sungrow_shadow_soc
+            name: Battery
+          - entity: sensor.sungrow_shadow_price
+            name: Price

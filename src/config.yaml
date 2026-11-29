@@ -1,0 +1,49 @@
+name: Sungrow Shadow Planner
+version: "0.3.0"
+slug: sungrow_shadow
+description: 'Read-only block planner for Sungrow SH10RT: cheap-night charge, cover
+  the price peak'
+image: ghcr.io/YOUR_GITHUB_USER/{arch}-sungrow-shadow
+arch:
+- aarch64
+- amd64
+init: false
+homeassistant_api: true
+startup: application
+boot: auto
+map:
+- share:rw
+options:
+  inverter_host: 192.168.0.118
+  inverter_port: 502
+  slave_id: 1
+  price_area: SE3
+  retail_markup: 0.05
+  energy_tax: 0.0
+  grid_transfer: 0.0
+  vat: 0.25
+  capacity_kwh: 16.0
+  min_soc: 0.1
+  max_soc: 1.0
+  round_trip_eff: 0.88
+  assumed_load_kw: 1.5
+  charge_kw: 2.5
+  min_spread_sek: 0.1
+  min_block_hours: 1.0
+schema:
+  inverter_host: str
+  inverter_port: port
+  slave_id: int
+  price_area: list(SE1|SE2|SE3|SE4)
+  retail_markup: float
+  energy_tax: float
+  grid_transfer: float
+  vat: float
+  capacity_kwh: float
+  min_soc: float(0,1)
+  max_soc: float(0,1)
+  round_trip_eff: float(0.5,1)
+  assumed_load_kw: float
+  charge_kw: float(0.5,10)
+  min_spread_sek: float(0,2)
+  min_block_hours: float(0.25,6)
