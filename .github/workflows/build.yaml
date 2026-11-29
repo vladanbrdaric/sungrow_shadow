@@ -26,7 +26,12 @@ jobs:
       - name: Read version and owner
         id: meta
         run: |
-          echo "version=$(grep '^version:' sungrow_shadow/config.yaml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+          version=$(grep '^version:' sungrow_shadow/config.yaml | cut -d'"' -f2)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from sungrow_shadow/config.yaml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-qemu-action@v3

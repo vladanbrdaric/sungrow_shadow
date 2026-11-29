@@ -3,7 +3,7 @@ version: "0.3.0"
 slug: sungrow_shadow
 description: 'Read-only block planner for Sungrow SH10RT: cheap-night charge, cover
   the price peak'
-image: ghcr.io/YOUR_GITHUB_USER/{arch}-sungrow-shadow
+image: ghcr.io/vladanbrdaric/{arch}-sungrow-shadow
 arch:
 - aarch64
 - amd64
