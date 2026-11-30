@@ -30,10 +30,15 @@ Open the add-on and click **Open Web UI** (or turn on **Show in sidebar**).
 The page is one timeline with a dotted NOW line: measured history on the
 left, and on the right both schedules simulated from the current SOC to the
 end of the published prices. Your inverter schedule is blue and the plan is
-orange: battery power, SOC and a mode strip for each. Scroll to zoom and drag
-to move through the stored history. The cards show the expected grid cost and
+orange: battery power, SOC and a mode strip for each. Move and zoom with the
+buttons (on a computer also drag, and Ctrl + scroll to zoom); tap or hover for
+details. The cards show the expected grid cost and
 grid charging of each schedule, and for the history in view how often the modes
 matched and the actual vs plan grid cost.
+
+**Download CSV** exports what is in view as one table: `measured` rows before
+NOW (your columns are what the battery actually did) and `expected` rows after
+it (both schedules simulated).
 
 The forecast has no PV forecast and assumes the house draws `assumed_load_kw`.
 Forced charging is simulated at `forced_charge_kw` (what iSolarCloud forced

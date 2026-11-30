@@ -23,8 +23,6 @@
   header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 6px; }
   h1 { font-size: 18px; font-weight: 600; margin: 0 auto 0 0; }
   .hint { font-size: 12px; color: var(--muted); }
-  .hint button { border: 1px solid var(--grid); background: var(--panel); color: var(--text);
-                 padding: 3px 9px; border-radius: 6px; cursor: pointer; font: inherit; margin-left: 6px; }
   .sched { font-size: 13px; color: var(--muted); margin-bottom: 12px; }
   .sched b { color: var(--text); font-weight: 600; }
   .panel { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px;
@@ -34,8 +32,14 @@
   .legend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
   .legend i.dash { border-top-style: dashed; }
   .legend i.band { height: 10px; border: 0; border-radius: 2px; }
-  canvas { display: block; width: 100%; cursor: grab; touch-action: none; }
+  canvas { display: block; width: 100%; cursor: grab; }
   canvas.drag { cursor: grabbing; }
+  .nav { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .nav button { border: 1px solid var(--grid); background: var(--panel); color: var(--text);
+                min-width: 38px; height: 34px; padding: 0 10px; border-radius: 8px; cursor: pointer; font: inherit; }
+  .nav button:active { background: var(--grid); }
+  .nav .sep { width: 8px; }
+  .hint { width: 100%; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 12px; }
   .stat { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px; padding: 10px 12px; }
   .stat .k { font-size: 12px; color: var(--muted); }
@@ -49,12 +53,26 @@
   #tip div { display: flex; justify-content: space-between; gap: 14px; }
   #tip .y { color: var(--yours); } #tip .p { color: var(--plan); }
   footer { font-size: 12px; color: var(--muted); }
+  @media (max-width: 700px) {
+    body { padding: 8px; }
+    .panel { padding: 8px 6px 4px; }
+    .stats { grid-template-columns: 1fr 1fr; gap: 8px; }
+    .stat .v { font-size: 15px; }
+    .legend { gap: 8px; font-size: 11px; }
+    h1 { font-size: 16px; }
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>Battery: your schedule vs plan</h1>
-  <span class="hint">Scroll to zoom, drag to move<button id="reset">Back to now</button></span>
+  <div class="nav">
+    <button id="left" title="Earlier">◀</button><button id="right" title="Later">▶</button>
+    <button id="zout" title="Zoom out">−</button><button id="zin" title="Zoom in">+</button>
+    <button id="reset">Now</button><span class="sep"></span>
+    <button id="csv" title="Measured history and the expected part in the current view">Download CSV</button>
+  </div>
+  <span class="hint" id="hint"></span>
 </header>
 <div class="sched" id="sched"></div>
 <div class="stats" id="stats"></div>
@@ -109,18 +127,35 @@ function bounds() {
   const hi = f ? Math.max(f.end, now + 3600) : now + 12 * 3600;
   return [lo, hi];
 }
+const narrow = () => innerWidth < 700;
 function resetView() {
   const [, hi] = bounds();
-  view = [data.now - 24 * 3600, hi];
+  view = narrow() ? clampView(data.now - 6 * 3600, data.now + 18 * 3600) : clampView(data.now - 24 * 3600, hi);
 }
-document.getElementById("reset").onclick = () => { resetView(); draw(); };
+const TOUCH = matchMedia("(hover: none)").matches;
+document.getElementById("hint").textContent = TOUCH
+  ? "Tap the chart for details. Use the buttons to move and zoom."
+  : "Drag to move, Ctrl + scroll to zoom. Hover for details.";
+const pan = k => { if (!view) return; const d = (view[1] - view[0]) * k; view = clampView(view[0] + d, view[1] + d); hideTip(); draw(); };
+const zoom = k => { if (!view) return; const m = (view[0] + view[1]) / 2, h = (view[1] - view[0]) / 2 * k; view = clampView(m - h, m + h); hideTip(); draw(); };
+document.getElementById("left").onclick = () => pan(-1 / 3);
+document.getElementById("right").onclick = () => pan(1 / 3);
+document.getElementById("zout").onclick = () => zoom(1.5);
+document.getElementById("zin").onclick = () => zoom(1 / 1.5);
+document.getElementById("reset").onclick = () => { resetView(); hideTip(); draw(); };
+document.getElementById("csv").onclick = () => {
+  if (!view) return;
+  const a = document.createElement("a");
+  a.href = `api/export.csv?from=${Math.floor(view[0])}&to=${Math.ceil(view[1])}`;
+  a.download = ""; document.body.appendChild(a); a.click(); a.remove();
+};
 
 // ---- chart helpers ---------------------------------------------------------
 function setup(cv, T) {
   const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.getAttribute("height");
   cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const c = { g, w, h, L: 60, R: 48, T, B: 24 };
+  const c = { g, w, h, L: narrow() ? 46 : 60, R: narrow() ? 34 : 48, T, B: 24 };
   const [t0, t1] = view;
   c.x = ts => c.L + (ts - t0) / (t1 - t0) * (c.w - c.L - c.R);
   c.t = px => t0 + (px - c.L) / (c.w - c.L - c.R) * (t1 - t0);
@@ -136,7 +171,8 @@ function yScale(c, lo, hi) { return v => c.T + (1 - (v - lo) / (hi - lo)) * (c.h
 function clip(c) { c.g.save(); c.g.beginPath(); c.g.rect(c.L, 0, c.w - c.L - c.R, c.h); c.g.clip(); }
 function xAxis(c) {
   const g = c.g, [t0, t1] = view, spanH = (t1 - t0) / 3600;
-  const stepH = [1, 2, 3, 6, 12, 24, 48, 24 * 7].find(s => spanH / s <= 12) || 24 * 14;
+  const maxTicks = Math.max(3, Math.floor((c.w - c.L - c.R) / 75));
+  const stepH = [1, 2, 3, 6, 12, 24, 48, 24 * 7].find(s => spanH / s <= maxTicks) || 24 * 14;
   g.font = "11px system-ui"; g.textAlign = "center";
   const d = new Date(t0 * 1000); d.setMinutes(0, 0, 0);
   if (stepH >= 24) d.setHours(0, 0, 0, 0); else d.setHours(Math.floor(d.getHours() / stepH) * stepH);
@@ -325,7 +361,9 @@ function stats() {
 // ---- interaction -----------------------------------------------------------
 const tip = document.getElementById("tip");
 function clampView(a, b) {
-  const [lo, hi] = bounds(), span = Math.min(Math.max(b - a, 3 * 3600), hi - lo);
+  const [lo, hi] = bounds();
+  if (!isFinite(a) || !isFinite(b)) { a = data.now - 6 * 3600; b = data.now + 18 * 3600; }
+  const span = Math.min(Math.max(b - a, 3 * 3600), hi - lo);
   a = Math.max(lo, Math.min(a, hi - span));
   return [a, a + span];
 }
@@ -360,31 +398,54 @@ function showTip(e, ts) {
   tip.style.left = (x + w > innerWidth ? e.clientX - w - 16 : x) + "px";
   tip.style.top = Math.min(e.clientY + 12, innerHeight - tip.offsetHeight - 8) + "px";
 }
+function hideTip() { hoverTs = null; tip.style.display = "none"; }
+function xOf(cv, e) { return e.clientX - cv.getBoundingClientRect().left; }
 for (const id of ["power", "soc"]) {
   const cv = document.getElementById(id);
   let drag = null;
+  // Desktop: Ctrl + wheel (and trackpad pinch) zooms, sideways wheel pans,
+  // plain vertical wheel is left to the page.
   cv.addEventListener("wheel", e => {
-    if (!data) return; e.preventDefault();
-    const c = charts[id], at = c.t(e.offsetX), k = e.deltaY > 0 ? 1.25 : 0.8;
-    view = clampView(at - (at - view[0]) * k, at + (view[1] - at) * k);
-    hoverTs = at; draw(); showTip(e, at);
+    if (!data || !charts[id]) return;
+    const c = charts[id], span = view[1] - view[0];
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const at = c.t(xOf(cv, e)), k = Math.exp(Math.max(-0.5, Math.min(0.5, e.deltaY * 0.01)));
+      view = clampView(at - (at - view[0]) * k, at + (view[1] - at) * k);
+    } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      e.preventDefault();
+      const d = e.deltaX / (c.w - c.L - c.R) * span;
+      view = clampView(view[0] + d, view[1] + d);
+    } else return;
+    hideTip(); draw();
   }, { passive: false });
+  // Mouse only: drag pans, hover shows details. Touch is left to the browser
+  // (page scroll); a tap shows details.
   cv.addEventListener("pointerdown", e => {
-    drag = { x: e.clientX, v: view.slice() }; cv.setPointerCapture(e.pointerId); cv.classList.add("drag");
+    if (e.pointerType !== "mouse" || e.button !== 0 || !view) return;
+    drag = { x: e.clientX, v: view.slice(), moved: false };
+    cv.setPointerCapture(e.pointerId); cv.classList.add("drag");
   });
   cv.addEventListener("pointerup", e => { drag = null; cv.classList.remove("drag"); });
   cv.addEventListener("pointermove", e => {
-    if (!data || !charts[id]) return;
+    if (e.pointerType !== "mouse" || !data || !charts[id]) return;
     const c = charts[id];
     if (drag) {
-      const dt = (drag.x - e.clientX) / (c.w - c.L - c.R) * (drag.v[1] - drag.v[0]);
-      view = clampView(drag.v[0] + dt, drag.v[1] + dt); tip.style.display = "none"; hoverTs = null; draw(); return;
+      const d = (drag.x - e.clientX) / (c.w - c.L - c.R) * (drag.v[1] - drag.v[0]);
+      view = clampView(drag.v[0] + d, drag.v[1] + d); hideTip(); draw(); return;
     }
-    hoverTs = c.t(e.offsetX); draw(); showTip(e, hoverTs);
+    hoverTs = c.t(xOf(cv, e)); draw(); showTip(e, hoverTs);
   });
-  cv.addEventListener("pointerleave", () => { if (!drag) { hoverTs = null; tip.style.display = "none"; draw(); } });
-  cv.addEventListener("dblclick", () => { resetView(); draw(); });
+  cv.addEventListener("pointerleave", e => { if (e.pointerType === "mouse" && !drag) { hideTip(); draw(); } });
+  cv.addEventListener("click", e => {
+    if (!TOUCH || !data || !charts[id]) return;
+    hoverTs = charts[id].t(xOf(cv, e)); draw(); showTip(e, hoverTs);
+    e.stopPropagation();
+  });
+  cv.addEventListener("dblclick", () => { if (!TOUCH) { resetView(); draw(); } });
 }
+document.addEventListener("click", () => { if (TOUCH && hoverTs != null) { hideTip(); draw(); } });
+addEventListener("scroll", () => { if (TOUCH && tip.style.display === "block") { hideTip(); draw(); } }, { passive: true });
 addEventListener("resize", draw);
 setInterval(load, 5 * 60 * 1000);
 load();

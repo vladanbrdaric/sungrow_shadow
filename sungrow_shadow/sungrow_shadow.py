@@ -25,9 +25,9 @@ Run:  python3 sungrow_shadow.py            # loop every 15 min + web page
       python3 sungrow_shadow.py --once     # one run
       python3 sungrow_shadow.py --demo     # fake prices, no inverter
 """
-import argparse, datetime as dt, json, logging, math, os, sqlite3, threading, time
+import argparse, csv, datetime as dt, io, json, logging, math, os, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 # ---------------------------------------------------------------- config ----
 CFG = {
@@ -494,8 +494,33 @@ def forecast():
     return {"rows": rows, "end": end, "has_schedule": sched is not None,
             "totals": {k: round(v, 2) for k, v in tot.items()}}
 
+def export_csv(t0, t1):
+    """Measured samples and the forecast between t0 and t1 as one table.
+    Before NOW 'yours' is what the battery actually did; after NOW both
+    columns are the simulation."""
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["time", "kind", "your_mode", "plan_mode", "your_battery_w", "plan_battery_w",
+                "your_soc_pct", "plan_soc_pct", "price_sek", "load_w", "pv_w", "grid_w"])
+    iso = lambda ts: dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes")
+    with db() as con:
+        rows = con.execute(
+            "SELECT ts, soc_pct, battery_w, planned_battery_w, planned_mode, price_sek, "
+            "load_w, pv_w, grid_w, schedule_mode FROM samples WHERE ts BETWEEN ? AND ? "
+            "ORDER BY ts", (t0, t1)).fetchall()
+    for ts, soc, bw, pbw, pm, price, load, pv, grid, sm in rows:
+        w.writerow([iso(ts), "measured", sm or "", pm, round(bw), round(pbw),
+                    round(soc, 1), "", price, round(load), round(pv), round(grid)])
+    fc = forecast()
+    if fc:
+        for ts, price, pm, sm, pw, sw, psoc, ssoc in fc["rows"]:
+            if t0 <= ts <= t1:
+                w.writerow([iso(ts), "expected", sm or "", pm, "" if sw is None else sw, pw,
+                            "" if ssoc is None else ssoc, psoc, price, "", "", ""])
+    return out.getvalue()
+
 # ------------------------------------------------------------- web page -----
-PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
+PAGE =os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
 
 class Web(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -522,15 +547,24 @@ class Web(BaseHTTPRequestHandler):
                     "min_soc": CFG["min_soc"], "max_soc": CFG["max_soc"],
                     "assumed_load_kw": CFG["assumed_load_kw"],
                     "retention_days": CFG["retention_days"]}}).encode())
+        elif u.path.endswith("/api/export.csv"):
+            q = parse_qs(u.query)
+            t0 = int(q.get("from", [0])[0])
+            t1 = int(q.get("to", [time.time() + 3 * 86400])[0])
+            name = f"battery_{dt.datetime.fromtimestamp(t0):%Y%m%d-%H%M}_{dt.datetime.fromtimestamp(t1):%Y%m%d-%H%M}.csv"
+            self.send(200, "text/csv; charset=utf-8", export_csv(t0, t1).encode(),
+                      {"Content-Disposition": f'attachment; filename="{name}"'})
         elif u.path.endswith("/"):
             with open(PAGE, "rb") as f:
                 self.send(200, "text/html; charset=utf-8", f.read())
         else:
             self.send(404, "text/plain", b"not found")
 
-    def send(self, code, ctype, body):
+    def send(self, code, ctype, body, headers=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
