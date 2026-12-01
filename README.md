@@ -43,7 +43,9 @@ it (both schedules simulated).
 The forecast has no PV forecast and assumes the house draws `assumed_load_kw`.
 Forced charging is simulated at `forced_charge_kw` (what iSolarCloud forced
 charging really uses; it has no power setting) up to the target SOC, and the
-plan at `charge_kw`.
+plan at `charge_kw`. iSolarCloud repeats forced charge periods every day, but
+the schedule is rewritten daily, so the forecast counts each period only once
+(the one running now or the next one) and leaves out its repeat.
 
 `dashboard.yaml` is a ready-made dashboard: plan table, price chart coloured by
 planned mode (needs `apexcharts-card` from HACS) and a 48-hour history.

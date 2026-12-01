@@ -447,6 +447,7 @@ def forecast():
     """Simulate the rest of the known price window twice from the current SOC:
     once following the inverter schedule, once following the plan. No PV
     forecast; the house is assumed to draw `assumed_load_kw` all the time.
+    Each forced charge period of the schedule is simulated only once.
     Rows: [ts, price, plan_mode, sched_mode, plan_w, sched_w, plan_soc, sched_soc]."""
     slots, inv, plan = STATE.get("slots"), STATE.get("inv"), STATE.get("plan")
     if not slots or not inv:
@@ -467,6 +468,7 @@ def forecast():
     p_soc = s_soc = inv["battery_soc_pct"]
     s_lo = sched["min_soc_pct"] if sched else c["min_soc"] * 100
     s_hi = sched["max_soc_pct"] if sched else c["max_soc"] * 100
+    seen, done = set(), set()       # forced charge periods started / finished
     rows, tot = [], {"plan_cost": 0.0, "sched_cost": 0.0, "plan_kwh": 0.0, "sched_kwh": 0.0}
     for t, spot in slots:
         if t + SLOT <= now:
@@ -477,8 +479,19 @@ def forecast():
         pkw, p_next = step(pm, p_soc, c["min_soc"] * 100, c["max_soc"] * 100, c["charge_kw"])
         sm, skw, s_next = None, None, s_soc
         if sched:
-            sm = schedule_mode(sched, t)
-            hi = min(s_hi, _charge_target(sched, t))
+            # The user rewrites the schedule every day, so each forced charge
+            # period counts once: the run in progress or the next one. Its
+            # repeat the day after is left out.
+            hhmm = t.strftime("%H:%M")
+            for i, w in enumerate(sched["forced_charge"]):
+                if _in_window(hhmm, w):
+                    seen.add(i)
+                elif i in seen:
+                    done.add(i)
+            once = dict(sched, forced_charge=[w for i, w in enumerate(sched["forced_charge"])
+                                              if i not in done])
+            sm = schedule_mode(once, t)
+            hi = min(s_hi, _charge_target(once, t))
             skw, s_next = step(sm, s_soc, s_lo, hi, c["forced_charge_kw"])
         h = (t + SLOT - max(t, now)).total_seconds() / 3600     # first slot is partial
         tot["plan_cost"] += max(0.0, load + pkw) * h * price
