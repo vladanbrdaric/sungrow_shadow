@@ -8,6 +8,39 @@ Install: Settings -> Add-ons -> Add-on Store -> ⋮ -> Repositories -> add this 
 
 Release a new version: bump `version` in `sungrow_shadow/config.yaml` and push.
 
+## How the plan is made
+
+Every 15 minutes, from the real SOC, over the published prices:
+
+1. The house use of every quarter comes from the load prediction (below).
+2. The quarters are taken from most to least expensive. Each is covered from
+   the battery with the cheapest energy that pays off after losses
+   (`round_trip_eff`) and `min_spread_sek`: charging in a cheaper quarter
+   before it, or energy already in the battery (refilled later, or left
+   empty and valued at the cheapest price in the window). SOC stays within
+   `min_soc`-`max_soc` all the time. A cold day covers fewer hours, a mild
+   day more.
+3. The result is fitted to iSolarCloud: at most 2 discharge windows and 2
+   forced charge periods a day. When there are more, the planner tries
+   merging each gap and dropping each window, simulates each option the way
+   the inverter runs it (self-consumption drains the battery in time order)
+   and keeps the cheapest. Window edges are then moved while that gets
+   cheaper, so energy is kept for price spikes. Windows that save less than
+   1 SEK are dropped.
+
+   The planner also makes the same plan without the 2-window limit. If that
+   saves at least `extra_windows_min_sek` more (default 5 SEK), it is used
+   instead: iSolarCloud still only holds 2 windows, so the plan then needs a
+   schedule change during the day. The reason line on the page always says
+   what more windows would save.
+4. Discharge windows run self-consumption, charge periods charge at
+   `charge_kw` to a target SOC (only what the windows need), the rest holds
+   the battery.
+
+The page shows the plan as iSolarCloud settings under your own schedule
+(forced charge periods with target SOC, discharge windows, per day) with the
+reason. `min_block_hours` is no longer used.
+
 ## Dashboard
 
 The add-on publishes three sensors to Home Assistant every 15 minutes:
@@ -40,12 +73,48 @@ matched and the actual vs plan grid cost.
 NOW (your columns are what the battery actually did) and `expected` rows after
 it (both schedules simulated).
 
-The forecast has no PV forecast and assumes the house draws `assumed_load_kw`.
+The forecast has no PV forecast. The house load comes from the load
+prediction below (`assumed_load_kw` only for hours with no prediction yet).
 Forced charging is simulated at `forced_charge_kw` (what iSolarCloud forced
 charging really uses; it has no power setting) up to the target SOC, and the
 plan at `charge_kw`. iSolarCloud repeats forced charge periods every day, but
 the schedule is rewritten daily, so the forecast counts each period only once
 (the one running now or the next one) and leaves out its repeat.
+
+## Hourly load and temperature
+
+The house load is read every minute (one input register, read-only) and
+stored per hour in the `hourly` table, next to the outdoor temperature from
+SMHI's open data: the nearest active station that reports every hour, found
+from `latitude`/`longitude`. Each hour's temperature is the mean of SMHI's
+readings at its start and end. At start the add-on fills in the temperature
+for hours already in the database (SMHI keeps about 4 months), and hours from
+before the 1-minute readings get the average of their 15-minute samples
+(source `snapshot`). **Hourly data** on the page downloads the table: hour,
+temperature, kWh used, number of readings and source.
+
+## Load prediction
+
+Once an hour the add-on fetches SMHI's temperature forecast (at the
+station's own position, so forecast and measurements describe the same
+place) and predicts the house load for the next 48 hours:
+
+1. For each coming hour, find past hours that looked the same: outdoor
+   temperature (about ±2 °C), the mean temperature of the 12 hours before
+   (the house reacts with a delay), time of day (about ±2 h) and weekday or
+   weekend.
+2. With at least 5 such hours, use the weighted average load of the 10
+   closest. Closer and newer hours count more; hours from the 15-minute
+   snapshots count half.
+3. With fewer, use a line fitted to all hours (load against temperature,
+   never more load when warmer) plus the average shape of the day.
+4. With less than a day of measured hours, `assumed_load_kw`.
+
+Every prediction is stored (`predictions` table) so the page can show the
+measured load next to what was predicted beforehand, and the error. The
+**House load and outdoor temperature** chart shows both, and the tooltip
+says what each prediction is based on and warns when the forecast is
+colder or warmer than anything measured so far.
 
 `dashboard.yaml` is a ready-made dashboard: plan table, price chart coloured by
 planned mode (needs `apexcharts-card` from HACS) and a 48-hour history.

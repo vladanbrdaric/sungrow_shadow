@@ -57,6 +57,20 @@ towards the inverter and the heat pump. It only reads.
 
 ## Step 1: Learned load profile
 
+**Status (0.6.0):** built. 1-minute load readings per hour, SMHI observations
+and forecast (`snow1g` API, at the station's position), nearest-neighbour
+prediction with a trend fallback, stored predictions and error on the page.
+Still to do from the list below: appliance separation (GRILLPLATS), heat pump
+and garage features, energy counters as a cross-check.
+
+**Planner (0.6.0):** most expensive quarters first, each covered by the
+cheapest energy that pays off (charged before, or in the battery and refilled
+after), packed into iSolarCloud's 2 + 2 slots per day by simulating the
+options, charge periods with a target SOC, replanned every 15 min. More than
+2 windows a day when that saves `extra_windows_min_sek` more (needs a
+schedule change during the day). It is a
+heuristic; the DP optimiser below stays the next step, mainly for PV.
+
 **Measure correctly**
 - Use the inverter's energy counters for exact kWh per 15 min. Fall back to
   1-minute readings averaged per 15 min.

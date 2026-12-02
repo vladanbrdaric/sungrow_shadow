@@ -1,8 +1,8 @@
 name: Sungrow Shadow Planner
-version: "0.5.3"
+version: "0.6.0"
 slug: sungrow_shadow
-description: 'Read-only block planner for Sungrow SH10RT: cheap-night charge, cover
-  the price peak'
+description: 'Read-only battery planner for Sungrow SH10RT: covers the most expensive
+  hours from the battery, sized by the temperature-based load prediction'
 image: ghcr.io/vladanbrdaric/{arch}-sungrow-shadow
 arch:
 - aarch64
@@ -32,8 +32,11 @@ options:
   charge_kw: 2.5
   forced_charge_kw: 9.0
   min_spread_sek: 0.1
+  extra_windows_min_sek: 5.0
   min_block_hours: 1.0
   retention_days: 90
+  latitude: 57.653
+  longitude: 14.697
 schema:
   inverter_host: str
   inverter_port: port
@@ -51,5 +54,8 @@ schema:
   charge_kw: float(0.5,10)
   forced_charge_kw: float(0.5,15)
   min_spread_sek: float(0,2)
+  extra_windows_min_sek: float(0,1000)
   min_block_hours: float(0.25,6)
   retention_days: int(90,3650)
+  latitude: float(55,70)
+  longitude: float(10,25)

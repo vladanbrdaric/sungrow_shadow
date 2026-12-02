@@ -8,13 +8,13 @@
   :root {
     --bg: #fafafa; --panel: #fff; --text: #1c1c1c; --muted: #6b6b6b; --grid: #e6e6e6;
     --yours: #1e6fd9; --plan: #e8710a; --price: #a0a0a0; --future: rgba(0,0,0,.025);
-    --charge: #66bb6a; --hold: #b0b0b0; --normal: #ffcc80; --peak: #fb8c00; --other: #ab47bc;
+    --load: #00897b; --temp: #c2185b; --charge: #66bb6a; --hold: #b0b0b0; --normal: #ffcc80; --peak: #fb8c00; --other: #ab47bc;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #111; --panel: #1b1b1b; --text: #e8e8e8; --muted: #9a9a9a; --grid: #2c2c2c;
       --yours: #5b9cff; --plan: #ff9a3d; --price: #6f6f6f; --future: rgba(255,255,255,.03);
-      --charge: #43a047; --hold: #5f5f5f; --normal: #8a6a3c; --peak: #e07b00; --other: #8e44ad;
+      --load: #4db6ac; --temp: #f06292; --charge: #43a047; --hold: #5f5f5f; --normal: #8a6a3c; --peak: #e07b00; --other: #8e44ad;
     }
   }
   * { box-sizing: border-box; }
@@ -71,10 +71,12 @@
     <button id="zout" title="Zoom out">−</button><button id="zin" title="Zoom in">+</button>
     <button id="reset">Now</button><span class="sep"></span>
     <button id="csv" title="Measured history and the expected part in the current view">Download CSV</button>
+    <a href="api/hourly.csv" download><button title="Every hour: SMHI temperature and house load">Hourly data</button></a>
   </div>
   <span class="hint" id="hint"></span>
 </header>
 <div class="sched" id="sched"></div>
+<div class="sched" id="plan"></div>
 <div class="stats" id="stats"></div>
 
 <div class="panel">
@@ -88,7 +90,7 @@
     <span><i class="band" style="background:var(--charge)"></i>Forced charge</span>
     <span><i class="band" style="background:var(--hold)"></i>Hold (no discharge)</span>
     <span><i class="band" style="background:var(--normal)"></i>May discharge</span>
-    <span><i class="band" style="background:var(--peak)"></i>Peak (plan)</span>
+    <span><i class="band" style="background:var(--peak)"></i>Discharge window (plan)</span>
   </div>
   <canvas id="power" height="340"></canvas>
 </div>
@@ -101,6 +103,16 @@
     <span><i style="border-color:var(--price)"></i>Price (right axis)</span>
   </div>
   <canvas id="soc" height="220"></canvas>
+</div>
+
+<div class="panel">
+  <h2>House load (kW) and outdoor temperature (°C)</h2>
+  <div class="legend">
+    <span><i style="border-color:var(--load)"></i>House load per hour, measured</span>
+    <span><i class="dash" style="border-color:var(--load)"></i>Predicted from temperature</span>
+    <span><i style="border-color:var(--temp)"></i>Outdoor, SMHI (right axis; dashed = forecast)</span>
+  </div>
+  <canvas id="load" height="220"></canvas>
 </div>
 
 <footer id="foot"></footer>
@@ -201,17 +213,18 @@ function yAxis(c, ticks, y, side, fmt) {
   }
 }
 // pts: [[ts, value], ...]; each value holds until the next point (max STEP), or until `until`.
-function stepLine(c, pts, y, color, dash, until) {
-  const g = c.g; g.strokeStyle = color; g.lineWidth = 2; g.setLineDash(dash || []);
+function stepLine(c, pts, y, color, dash, until, step = 900, width = 2) {
+  const gap = step === 900 ? GAP : step * 1.5;
+  const g = c.g; g.strokeStyle = color; g.lineWidth = width; g.setLineDash(dash || []);
   g.beginPath(); let prev = null;
   for (const [ts, v] of pts) {
-    if (v == null) { if (prev) g.lineTo(c.x(prev[0] + STEP), y(prev[1])); prev = null; continue; }
+    if (v == null) { if (prev) g.lineTo(c.x(prev[0] + step), y(prev[1])); prev = null; continue; }
     const x = c.x(ts), yy = y(v);
-    if (prev && ts - prev[0] <= GAP) { g.lineTo(x, y(prev[1])); g.lineTo(x, yy); }
-    else { if (prev) g.lineTo(c.x(prev[0] + STEP), y(prev[1])); g.moveTo(x, yy); }
+    if (prev && ts - prev[0] <= gap) { g.lineTo(x, y(prev[1])); g.lineTo(x, yy); }
+    else { if (prev) g.lineTo(c.x(prev[0] + step), y(prev[1])); g.moveTo(x, yy); }
     prev = [ts, v];
   }
-  if (prev) g.lineTo(c.x(until != null ? until : prev[0] + STEP), y(prev[1]));
+  if (prev) g.lineTo(c.x(until != null ? until : prev[0] + step), y(prev[1]));
   g.stroke(); g.setLineDash([]);
 }
 function strip(c, segs, y, h, label) {
@@ -315,7 +328,59 @@ function draw() {
   stepLine(s, fv.map(r => [r[0], r[7]]), sy, css("--yours"), [6, 4], fEnd);
   s.g.restore();
   crosshair(s);
+  drawLoad();
   stats();
+}
+
+// hourly: [ts, temp, kw, readings, predicted_kw]; load_pred.rows: [ts, temp, kw, n, method, tlo, thi]
+function drawLoad() {
+  const [t0, t1] = view, HR = data.hourly || [], LP = (data.load_pred && data.load_pred.rows) || [];
+  const hv = HR.filter(r => r[0] >= t0 - 3600 && r[0] <= t1), lv = LP.filter(r => r[0] <= t1 && r[0] + 3600 >= t0);
+  const c = charts.load = setup(document.getElementById("load"), 16);
+  let kmax = 1, tlo = 0, thi = 5;
+  for (const r of hv) { for (const v of [r[2], r[4]]) if (v != null) kmax = Math.max(kmax, v);
+                        if (r[1] != null) { tlo = Math.min(tlo, r[1]); thi = Math.max(thi, r[1]); } }
+  for (const r of lv) { if (r[2] != null) kmax = Math.max(kmax, r[2]);
+                        if (r[1] != null) { tlo = Math.min(tlo, r[1]); thi = Math.max(thi, r[1]); } }
+  kmax = Math.ceil(kmax * 1.15 * 2) / 2; tlo = Math.floor(tlo - 1); thi = Math.ceil(thi + 1);
+  const ky = yScale(c, 0, kmax), ty = yScale(c, tlo, thi);
+  nowLine(c, true);
+  yAxis(c, niceTicks(0, kmax, 5), ky, "L", v => v.toFixed(v % 1 ? 1 : 0));
+  yAxis(c, niceTicks(tlo, thi, 5), ty, "R", v => v.toFixed(0) + "°");
+  xAxis(c);
+  clip(c);
+  if (tlo < 0 && thi > 0) { c.g.strokeStyle = css("--temp"); c.g.globalAlpha = .25; c.g.beginPath();
+    c.g.moveTo(c.L, ty(0)); c.g.lineTo(c.w - c.R, ty(0)); c.g.stroke(); c.g.globalAlpha = 1; }
+  const H = 3600, nowH = data.now - data.now % H;
+  stepLine(c, hv.map(r => [r[0], r[1]]), ty, css("--temp"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H, 1.5);
+  stepLine(c, lv.filter(r => r[0] >= nowH).map(r => [r[0], r[1]]), ty, css("--temp"), [5, 4], null, H, 1.5);
+  stepLine(c, hv.map(r => [r[0], r[4]]), ky, css("--load"), [2, 3], null, H, 1.5);   // what was predicted
+  stepLine(c, hv.map(r => [r[0], r[2]]), ky, css("--load"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H);
+  stepLine(c, lv.filter(r => r[0] + H > data.now).map(r => [Math.max(r[0], data.now), r[2]]), ky, css("--load"), [6, 4], null, H);
+  c.g.restore();
+  crosshair(c);
+}
+function loadTip(ts) {
+  const h = ts - ts % 3600, kw = v => v == null ? "–" : f(v, 2) + " kW";
+  const r = (data.hourly || []).find(x => x[0] === h);
+  const p = ((data.load_pred && data.load_pred.rows) || []).find(x => x[0] === h);
+  let out = "";
+  if (r && ts <= data.now) {
+    out += `<div><span>House load, this hour</span><span>${kw(r[2])}</span></div>`;
+    if (r[4] != null) out += `<div><span>Predicted beforehand</span><span>${kw(r[4])}</span></div>`;
+    if (r[1] != null) out += `<div><span>Outdoor</span><span>${f(r[1])} °C</span></div>`;
+  } else if (p) {
+    const b = data.load_pred.basis || {};
+    const basis = p[4] === "similar" ? `${p[3]} similar hours, ${f(p[5])} to ${f(p[6])} °C`
+      : p[4] === "trend" ? `temperature trend (${p[3]} similar hours, too few)`
+      : `no data yet: assumed ${data.cfg.assumed_load_kw} kW`;
+    out += `<div><span>House load, predicted</span><span>${p[2] == null ? data.cfg.assumed_load_kw + " kW" : kw(p[2])}</span></div>
+      <div><span>Outdoor, forecast</span><span>${f(p[1])} °C</span></div>
+      <div><span>Based on</span><span>${basis}</span></div>`;
+    if (b.tmin != null && (p[1] < b.tmin - 1 || p[1] > b.tmax + 1))
+      out += `<div><span>Note</span><span>${p[1] < b.tmin ? "colder" : "warmer"} than anything measured so far</span></div>`;
+  }
+  return out;
 }
 
 // ---- text ------------------------------------------------------------------
@@ -325,11 +390,20 @@ function info() {
   document.getElementById("sched").innerHTML = data.schedule
     ? `<b>Your inverter schedule:</b> ${data.schedule.text}`
     : "Your inverter schedule has not been read yet.";
+  const pl = data.plan || {};
+  document.getElementById("plan").innerHTML = pl.text || pl.why
+    ? `<b>Shadow plan:</b> ${pl.text || "self-consumption only"}<br><span>${pl.why || ""}</span>` : "";
   const fc = data.forecast;
   document.getElementById("foot").textContent =
     `${data.samples.length} saved samples, kept ${data.cfg.retention_days} days. ` +
-    (fc ? `Expected part runs to ${hm(fc.end)} (end of published prices), no PV forecast, house load assumed ${data.cfg.assumed_load_kw} kW.`
+    (fc ? `Expected part runs to ${hm(fc.end)} (end of published prices), no PV forecast. ` + loadText()
         : "No forecast yet: the add-on has not completed a run since it started.");
+}
+function loadText() {
+  const lp = data.load_pred || {}, b = lp.basis, st = lp.station;
+  if (!b || !b.hours) return `House load: not enough measured hours yet, assumed ${data.cfg.assumed_load_kw} kW.`;
+  return `House load predicted from ${b.hours} measured hours (${f(b.tmin)} to ${f(b.tmax)} °C)` +
+    (st ? `, temperature from SMHI ${st.name} (${st.km} km).` : ".");
 }
 function stats() {
   const [t0, t1] = view, h = STEP / 3600, items = [];
@@ -351,6 +425,22 @@ function stats() {
       costP += Math.max(0, (r[8] + r[3] - r[2]) / 1000) * h * r[5];
     }
   }
+  const lp = (data.load_pred && data.load_pred.rows) || [];
+  if (fc && lp.length) {
+    let e = 0;
+    for (const r of lp) {
+      const a = Math.max(r[0], data.now), b = Math.min(r[0] + 3600, fc.end);
+      if (b > a) e += (r[2] == null ? data.cfg.assumed_load_kw : r[2]) * (b - a) / 3600;
+    }
+    items.push(["Expected house use until " + hm(fc.end), f(e, 0) + " kWh", "predicted from temperature"]);
+  }
+  let ae = 0, an = 0, am = 0;
+  for (const r of data.hourly || [])
+    if (r[0] >= t0 && r[0] + 3600 <= Math.min(t1, data.now) && r[2] != null && r[4] != null && r[3] >= 45) {
+      ae += Math.abs(r[2] - r[4]); am += r[2]; an++;
+    }
+  if (an) items.push(["Load prediction error (history in view)", "± " + f(ae / an, 2) + " kW",
+    `${f(ae / am * 100, 0)} % over ${an} hours`]);
   if (sn) items.push(["Same mode as plan (history in view)", f(sm / sn * 100, 0) + " %", `${sn} samples`]);
   if (hv.length) items.push(["Grid cost (history in view)",
     `<span class="y">${f(costA, 0)}</span> / <span class="p">${f(costP, 0)}</span> SEK`, "actual / plan estimate"]);
@@ -392,6 +482,8 @@ function showTip(e, ts) {
       <div><span class="p">SOC, plan</span><span>${f(r[6], 0)} %</span></div>
       <div><span>Price</span><span>${f(r[1], 2)} SEK</span></div>`;
   }
+  const lt = loadTip(ts);
+  if (html) html += lt; else if (lt) html = `<b>${hm(ts)}</b>` + lt;
   if (!html) { tip.style.display = "none"; return; }
   tip.innerHTML = html; tip.style.display = "block";
   const x = e.clientX + 16, w = tip.offsetWidth;
@@ -400,7 +492,7 @@ function showTip(e, ts) {
 }
 function hideTip() { hoverTs = null; tip.style.display = "none"; }
 function xOf(cv, e) { return e.clientX - cv.getBoundingClientRect().left; }
-for (const id of ["power", "soc"]) {
+for (const id of ["power", "soc", "load"]) {
   const cv = document.getElementById(id);
   let drag = null;
   // Desktop: Ctrl + wheel (and trackpad pinch) zooms, sideways wheel pans,
