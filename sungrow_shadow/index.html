@@ -8,13 +8,13 @@
   :root {
     --bg: #fafafa; --panel: #fff; --text: #1c1c1c; --muted: #6b6b6b; --grid: #e6e6e6;
     --yours: #1e6fd9; --plan: #e8710a; --price: #a0a0a0; --future: rgba(0,0,0,.025);
-    --load: #00897b; --temp: #c2185b; --charge: #66bb6a; --hold: #b0b0b0; --normal: #ffcc80; --peak: #fb8c00; --other: #ab47bc;
+    --load: #00897b; --temp: #c2185b; --pv: #f9a825; --charge: #66bb6a; --hold: #b0b0b0; --normal: #ffcc80; --peak: #fb8c00; --other: #ab47bc;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #111; --panel: #1b1b1b; --text: #e8e8e8; --muted: #9a9a9a; --grid: #2c2c2c;
       --yours: #5b9cff; --plan: #ff9a3d; --price: #6f6f6f; --future: rgba(255,255,255,.03);
-      --load: #4db6ac; --temp: #f06292; --charge: #43a047; --hold: #5f5f5f; --normal: #8a6a3c; --peak: #e07b00; --other: #8e44ad;
+      --load: #4db6ac; --temp: #f06292; --pv: #fdd835; --charge: #43a047; --hold: #5f5f5f; --normal: #8a6a3c; --peak: #e07b00; --other: #8e44ad;
     }
   }
   * { box-sizing: border-box; }
@@ -71,12 +71,13 @@
     <button id="zout" title="Zoom out">−</button><button id="zin" title="Zoom in">+</button>
     <button id="reset">Now</button><span class="sep"></span>
     <button id="csv" title="Measured history and the expected part in the current view">Download CSV</button>
-    <a href="api/hourly.csv" download><button title="Every hour: SMHI temperature and house load">Hourly data</button></a>
+    <a href="api/hourly.csv" download><button title="Every hour: SMHI temperature, house load and appliance plugs">Hourly data</button></a>
   </div>
   <span class="hint" id="hint"></span>
 </header>
 <div class="sched" id="sched"></div>
 <div class="sched" id="plan"></div>
+<div class="sched" id="steer"></div>
 <div class="stats" id="stats"></div>
 
 <div class="panel">
@@ -106,9 +107,11 @@
 </div>
 
 <div class="panel">
-  <h2>House load (kW) and outdoor temperature (°C)</h2>
+  <h2>House load and solar (kW), outdoor temperature (°C)</h2>
   <div class="legend">
-    <span><i style="border-color:var(--load)"></i>House load per hour, measured</span>
+    <span><i style="border-color:var(--pv)"></i>Solar (PV), measured every 15 min</span>
+    <span><i style="border-color:var(--load)"></i>House load per hour, measured (without appliance plugs)</span>
+    <span><i style="border-color:var(--other)"></i>Including appliance plugs</span>
     <span><i class="dash" style="border-color:var(--load)"></i>Predicted from temperature</span>
     <span><i style="border-color:var(--temp)"></i>Outdoor, SMHI (right axis; dashed = forecast)</span>
   </div>
@@ -332,13 +335,15 @@ function draw() {
   stats();
 }
 
-// hourly: [ts, temp, kw, readings, predicted_kw]; load_pred.rows: [ts, temp, kw, n, method, tlo, thi]
+// hourly: [ts, temp, base_kw, readings, predicted_kw, plugs_kw]; load_pred.rows: [ts, temp, kw, n, method, tlo, thi]
 function drawLoad() {
   const [t0, t1] = view, HR = data.hourly || [], LP = (data.load_pred && data.load_pred.rows) || [];
   const hv = HR.filter(r => r[0] >= t0 - 3600 && r[0] <= t1), lv = LP.filter(r => r[0] <= t1 && r[0] + 3600 >= t0);
   const c = charts.load = setup(document.getElementById("load"), 16);
+  const sv = data.samples.filter(r => r[0] >= t0 - STEP && r[0] <= t1);
   let kmax = 1, tlo = 0, thi = 5;
-  for (const r of hv) { for (const v of [r[2], r[4]]) if (v != null) kmax = Math.max(kmax, v);
+  for (const r of sv) if (r[7] != null) kmax = Math.max(kmax, r[7] / 1000);
+  for (const r of hv) { for (const v of [r[2], r[4], r[2] != null && r[5] ? r[2] + r[5] : null]) if (v != null) kmax = Math.max(kmax, v);
                         if (r[1] != null) { tlo = Math.min(tlo, r[1]); thi = Math.max(thi, r[1]); } }
   for (const r of lv) { if (r[2] != null) kmax = Math.max(kmax, r[2]);
                         if (r[1] != null) { tlo = Math.min(tlo, r[1]); thi = Math.max(thi, r[1]); } }
@@ -354,7 +359,11 @@ function drawLoad() {
   const H = 3600, nowH = data.now - data.now % H;
   stepLine(c, hv.map(r => [r[0], r[1]]), ty, css("--temp"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H, 1.5);
   stepLine(c, lv.filter(r => r[0] >= nowH).map(r => [r[0], r[1]]), ty, css("--temp"), [5, 4], null, H, 1.5);
+  stepLine(c, sv.map(r => [r[0], r[7] == null ? null : r[7] / 1000]), ky, css("--pv"), null, data.now);  // solar
   stepLine(c, hv.map(r => [r[0], r[4]]), ky, css("--load"), [2, 3], null, H, 1.5);   // what was predicted
+  if (hv.some(r => r[5] != null))                                                    // incl. appliance plugs
+    stepLine(c, hv.map(r => [r[0], r[2] == null ? null : r[2] + (r[5] || 0)]), ky, css("--other"), null,
+             Math.min(data.now, hv[hv.length - 1][0] + H), H, 1.5);
   stepLine(c, hv.map(r => [r[0], r[2]]), ky, css("--load"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H);
   stepLine(c, lv.filter(r => r[0] + H > data.now).map(r => [Math.max(r[0], data.now), r[2]]), ky, css("--load"), [6, 4], null, H);
   c.g.restore();
@@ -367,6 +376,7 @@ function loadTip(ts) {
   let out = "";
   if (r && ts <= data.now) {
     out += `<div><span>House load, this hour</span><span>${kw(r[2])}</span></div>`;
+    if (r[5] != null) out += `<div><span>Appliance plugs</span><span>${kw(r[5])}</span></div>`;
     if (r[4] != null) out += `<div><span>Predicted beforehand</span><span>${kw(r[4])}</span></div>`;
     if (r[1] != null) out += `<div><span>Outdoor</span><span>${f(r[1])} °C</span></div>`;
   } else if (p) {
@@ -393,6 +403,13 @@ function info() {
   const pl = data.plan || {};
   document.getElementById("plan").innerHTML = pl.text || pl.why
     ? `<b>Shadow plan:</b> ${pl.text || "self-consumption only"}<br><span>${pl.why || ""}</span>` : "";
+  const st = data.steer || {}, sl = st.log || [], tm = ts => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const nw = sl.filter(r => r[1] === "write").length;
+  document.getElementById("steer").innerHTML = st.text
+    ? `<b>Steering, dry run (nothing is written):</b> slots would be ${st.text}<br><span>` +
+      `${nw} would-write${nw === 1 ? "" : "s"} in the last 24 h` +
+      (sl.length ? ":<br>" + sl.map(r => `${tm(r[0])} ${r[1] === "write" ? "would write " : ""}${r[2]}`).join("<br>") : "") +
+      "</span>" : "";
   const fc = data.forecast;
   document.getElementById("foot").textContent =
     `${data.samples.length} saved samples, kept ${data.cfg.retention_days} days. ` +

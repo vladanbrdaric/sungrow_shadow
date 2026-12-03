@@ -60,8 +60,13 @@ towards the inverter and the heat pump. It only reads.
 **Status (0.6.0):** built. 1-minute load readings per hour, SMHI observations
 and forecast (`snow1g` API, at the station's position), nearest-neighbour
 prediction with a trend fallback, stored predictions and error on the page.
-Still to do from the list below: appliance separation (GRILLPLATS), heat pump
-and garage features, energy counters as a cross-check.
+Still to do from the list below: heat pump and garage features, energy
+counters as a cross-check.
+
+**Appliance plugs (0.6.1):** GRILLPLATS plugs on dishwasher, washer and dryer,
+configured as `appliances` (HA power sensors). Read every minute with the
+house load and subtracted; the prediction learns the base load. Not yet:
+predicting appliance runs themselves (they are tied to cheap hours).
 
 **Planner (0.6.0):** most expensive quarters first, each covered by the
 cheapest energy that pays off (charged before, or in the battery and refilled
@@ -113,6 +118,22 @@ heuristic; the DP optimiser below stays the next step, mainly for PV.
    observations.
 5. Show on the page what a prediction is based on ("9 similar quarters,
    −5 to −7 °C, 2.6 kW") and the daily error between forecast and actual.
+
+## Steering the schedule (decided 2026-12-03)
+
+The user does not want to switch the EMS mode (forced charge/discharge): it
+would change how the inverter runs self-consumption. Instead the app may
+later rewrite the 2 + 2 schedule slots as time passes. Steps:
+
+1. **Dry run (0.6.1, built):** what would be written, on the page and in
+   `steer_log`. Nothing is written.
+2. One test write of one slot while the user watches iSolarCloud. Write each
+   slot's start and end in one Modbus write and read it back.
+3. Steering behind an HA switch, off by default; pause when the user changes
+   the schedule; write only on change.
+
+Lifting the read-only rule for step 2 is the user's decision; it has not
+been made.
 
 ## Step 2: Optimiser (dynamic programming over SOC)
 

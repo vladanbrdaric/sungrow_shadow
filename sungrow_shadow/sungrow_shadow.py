@@ -43,17 +43,24 @@ CFG = {
     "capacity_kwh": 16.0,
     "min_soc": 0.10,
     "max_soc": 1.00,
-    "charge_kw": 2.5,           # gentle grid charging (the plan)
-    "forced_charge_kw": 9.0,    # what iSolarCloud forced charging really uses
+    "charge_kw": 2.5,           # no longer used: the plan charges like iSolarCloud
+    "forced_charge_kw": 9.0,    # what iSolarCloud forced charging really uses (plan too)
     "round_trip_eff": 0.88,
     "assumed_load_kw": 1.5,     # average house load during the peak
     # Decisions
     "min_spread_sek": 0.10,     # required gain per kWh after losses
     "extra_windows_min_sek": 5.0,  # use more than 2 windows a day if it saves this much
+    "min_window_sek": 0.5,      # a discharge window, or a hold before or between windows,
+                                # must save at least this much, otherwise it goes
     "min_block_hours": 1.0,     # no longer used (kept so old options still load)
     # Outdoor temperature: nearest SMHI station with hourly readings
     "latitude": 57.653,
     "longitude": 14.697,
+    # Plugs on appliances that run when you choose (dishwasher, washer, dryer):
+    # [{"name": "Dishwasher", "entity": "sensor.dishwasher_power"}, ...].
+    # Power sensors in HA (W or kW). Read every minute and subtracted from the
+    # house load, so the prediction learns the house without them.
+    "appliances": [],
     # Storage and web page
     "retention_days": 90,
     "db_path": "shadow.db",
@@ -111,6 +118,9 @@ def read_schedule(c):
         "forced_charge_on": r[9] == 0xAA,
         "forced_charge_valid_day": r[10],
         "forced_charge": [{"start": a, "end": b, "target_soc": s} for a, b, s in chg if a != b],
+        # both slots in register order, empty ones too (start == end)
+        "discharge_slots": [{"start": a, "end": b} for a, b in dis],
+        "charge_slots": [{"start": a, "end": b, "target_soc": s} for a, b, s in chg],
     }
 
 def _in_window(hhmm, w):
@@ -212,8 +222,6 @@ def buy_price(spot):
     return (spot + c["retail_markup"] + c["energy_tax"] + c["grid_transfer"]) * (1 + c["vat"])
 
 # -------------------------------------------------------------- planner -----
-WINDOW_MIN_SEK = 1.0     # a discharge window must save at least this much
-
 def make_plan(slots, soc_pct):
     """Plan from the most expensive quarters down. Returns (blocks, reason);
     a block is a dict with start, end, mode (charge / hold / normal), avg
@@ -249,7 +257,7 @@ def make_plan(slots, soc_pct):
     hrs = [max(0.0, (t + SLOT - max(t, now)).total_seconds() / 3600) for t in times]
     load = [load_at(t) for t in times]
     need = [kw * h / eh for kw, h in zip(load, hrs)]          # kWh out of the battery
-    room = [c["charge_kw"] * h * eh for h in hrs]             # kWh into the battery
+    room = [c["forced_charge_kw"] * h * eh for h in hrs]      # kWh into the battery
     p_ref = min(pr)
     spread = c["min_spread_sek"]
     day = [t.date() for t in times]
@@ -437,16 +445,23 @@ def make_plan(slots, soc_pct):
             best = alt
         else:
             dmask = packed
-        # drop windows that save less than WINDOW_MIN_SEK
+        # Drop windows that save less than min_window_sek, and fill holds
+        # (before the first window or between two) that save less: the battery
+        # keeps covering the house. Replanned every 15 min from the real SOC,
+        # so a hold goes as soon as the battery holds more than expected.
         changed = True
         while changed:
             changed = False
-            for r in runs(dmask):
+            rs = runs(dmask)
+            holes = [(r1[1], r2[0]) for r1, r2 in zip(rs, rs[1:])]
+            if rs and 0 < rs[0][0] and day[rs[0][0]] == day[0]:
+                holes.insert(0, (0, rs[0][0]))                  # hold from now
+            for lo, hi, on in [r + (False,) for r in rs] + [h + (True,) for h in holes]:
                 m = dmask[:]
-                for i in range(*r):
-                    m[i] = False
+                for i in range(lo, hi):
+                    m[i] = on
                 alt = build(m, limit)
-                if alt[0] - best[0] < WINDOW_MIN_SEK:
+                if alt[0] - best[0] < c["min_window_sek"]:
                     best, dmask, changed = alt, m, True
                     break
         return best, dmask
@@ -503,7 +518,7 @@ def mode_at(plan, t):
     return None
 
 def describe(b):
-    label = {"charge": f"FORCED CHARGE {CFG['charge_kw']:.1f} kW to {b.get('target_soc', 100):.0f}%",
+    label = {"charge": f"FORCED CHARGE {CFG['forced_charge_kw']:.1f} kW to {b.get('target_soc', 100):.0f}%",
              "hold": "HOLD (battery idle)",
              "normal": "NORMAL self-consumption"}[b["mode"]]
     if b.get("peak"):
@@ -597,7 +612,22 @@ def init_db():
             temp_c     REAL,                        -- SMHI outdoor temperature
             load_w_sum REAL,                        -- sum of house load readings (W)
             n          INTEGER,                     -- number of readings; avg = sum / n
-            src        TEXT                         -- minute, or snapshot (15-min, before 0.6.0)
+            src        TEXT,                        -- minute, or snapshot (15-min, before 0.6.0)
+            appl_w_sum REAL,                        -- sum of all appliance plug readings (W)
+            appl_n     INTEGER                      -- readings with plug data; base = load - appl
+        );
+        CREATE TABLE IF NOT EXISTS steer_log (      -- steering dry run: would-writes
+            ts     INTEGER PRIMARY KEY,
+            kind   TEXT,                            -- write, or manual (you changed the schedule)
+            text   TEXT,
+            target TEXT                             -- JSON slot state after the write
+        );
+        CREATE TABLE IF NOT EXISTS appliance_hourly (   -- each plug per hour
+            ts     INTEGER,
+            name   TEXT,
+            w_sum  REAL,
+            n      INTEGER,
+            PRIMARY KEY (ts, name)
         );
         CREATE TABLE IF NOT EXISTS predictions (    -- load prediction, stored once an hour
             ts      INTEGER,                        -- the hour predicted
@@ -611,6 +641,10 @@ def init_db():
         cols = [r[1] for r in con.execute("PRAGMA table_info(samples)")]
         if "schedule_mode" not in cols:             # database from 0.4.0
             con.execute("ALTER TABLE samples ADD COLUMN schedule_mode TEXT")
+        cols = [r[1] for r in con.execute("PRAGMA table_info(hourly)")]
+        if "appl_w_sum" not in cols:                # database from before 0.6.1
+            con.execute("ALTER TABLE hourly ADD COLUMN appl_w_sum REAL")
+            con.execute("ALTER TABLE hourly ADD COLUMN appl_n INTEGER")
 
 def actual_battery_w(inv):
     """Register 13021 is unsigned and the running-state bits don't show the
@@ -628,7 +662,7 @@ def planned_battery_w(b, inv):
     full = soc >= CFG["max_soc"] * 100
     empty = soc <= CFG["min_soc"] * 100
     if mode == "charge":
-        return 0.0 if soc >= b.get("target_soc", CFG["max_soc"] * 100) else CFG["charge_kw"] * 1000
+        return 0.0 if soc >= b.get("target_soc", CFG["max_soc"] * 100) else CFG["forced_charge_kw"] * 1000
     if mode == "hold":
         return 0.0
     surplus = inv["pv_power_w"] - inv["load_power_w"]   # self-consumption
@@ -656,19 +690,66 @@ def save_sample(now, inv, price_now, b):
         con.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
         con.execute("DELETE FROM plans WHERE ts < ?", (cutoff,))
         con.execute("DELETE FROM hourly WHERE ts < ?", (cutoff,))
+        con.execute("DELETE FROM appliance_hourly WHERE ts < ?", (cutoff,))
+        con.execute("DELETE FROM steer_log WHERE ts < ?", (cutoff,))
         con.execute("DELETE FROM predictions WHERE ts < ?", (cutoff,))
         # keep the schedule that was in force at the cutoff
         con.execute("DELETE FROM schedules WHERE ts < (SELECT MAX(ts) FROM schedules "
                     "WHERE ts < ?)", (cutoff,))
 
 # --------------------------------------------- hourly load and temperature --
-def record_load(ts, w):
-    """Add one house load reading to its hour."""
+def read_appliances():
+    """Power of each appliance plug now, {name: W}, from HA's REST API
+    (read-only). None when no plugs are configured. A plug that can't be read
+    keeps its last value for 5 minutes, then counts as 0."""
+    apps = CFG.get("appliances") or []
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not apps or not token:
+        return None
+    import requests
+    last = STATE.setdefault("appl_last", {})
+    out, now = {}, time.time()
+    for a in apps:
+        name, ent = a["name"], a["entity"]
+        try:
+            r = requests.get("http://supervisor/core/api/states/" + ent, timeout=5,
+                             headers={"Authorization": f"Bearer {token}"})
+            r.raise_for_status()
+            js = r.json()
+            w = float(js["state"])
+            if (js.get("attributes") or {}).get("unit_of_measurement") == "kW":
+                w *= 1000
+            last[name] = (now, max(0.0, w))
+        except Exception as e:
+            if name not in STATE.setdefault("appl_warned", set()):
+                log.warning("could not read appliance %s (%s): %s", name, ent, e)
+                STATE["appl_warned"].add(name)
+        t, w = last.get(name, (0, 0.0))
+        out[name] = w if now - t <= 300 else 0.0
+    return out
+
+def record_load(ts, w, appl=None):
+    """Add one house load reading to its hour, with the appliance plugs read
+    at the same minute (`appl`: {name: W}, or None without plugs)."""
     h = int(ts) - int(ts) % 3600
+    a = sum(appl.values()) if appl is not None else None
     with db() as con:
-        con.execute("INSERT INTO hourly (ts, load_w_sum, n, src) VALUES (?,?,1,'minute') "
-                    "ON CONFLICT(ts) DO UPDATE SET load_w_sum = COALESCE(load_w_sum, 0) + "
-                    "excluded.load_w_sum, n = COALESCE(n, 0) + 1, src = 'minute'", (h, w))
+        con.execute("INSERT INTO hourly (ts, load_w_sum, n, src, appl_w_sum, appl_n) "
+                    "VALUES (?,?,1,'minute',?,?) ON CONFLICT(ts) DO UPDATE SET "
+                    "load_w_sum = COALESCE(load_w_sum, 0) + excluded.load_w_sum, "
+                    "n = COALESCE(n, 0) + 1, src = 'minute', "
+                    "appl_w_sum = COALESCE(appl_w_sum, 0) + COALESCE(excluded.appl_w_sum, 0), "
+                    "appl_n = COALESCE(appl_n, 0) + COALESCE(excluded.appl_n, 0)",
+                    (h, w, a, None if a is None else 1))
+        for name, v in (appl or {}).items():
+            con.execute("INSERT INTO appliance_hourly VALUES (?,?,?,1) ON CONFLICT(ts, name) "
+                        "DO UPDATE SET w_sum = w_sum + excluded.w_sum, n = n + 1", (h, name, v))
+
+def base_kw(s, n, a, an):
+    """House load without the appliance plugs (kW) from an hourly row's sums."""
+    if not n:
+        return None
+    return max(0.0, s / n - (a / an if an else 0.0)) / 1000
 
 def backfill_load():
     """Hours from before the 1-minute readings: average of the 15-min samples."""
@@ -775,13 +856,17 @@ def _hour_temps():
 
 def training_data(temps):
     """Complete hours with temperature and enough load readings:
-    (ts, features, kW, weight). 15-min snapshot hours count half."""
+    (ts, features, base kW, weight). The load is without the appliance plugs.
+    15-min snapshot hours count half; with plugs configured, hours from before
+    the plugs (appliances still inside the load) count half again."""
     with db() as con:
-        rows = con.execute("SELECT ts, temp_c, load_w_sum, n, src FROM hourly WHERE temp_c "
-                           "IS NOT NULL AND n > 0 AND ts + 3600 <= ? ORDER BY ts",
-                           (time.time(),)).fetchall()
-    return [(ts, _features(ts, t, _lag(temps, ts)), s / n / 1000, 1.0 if src == "minute" else 0.5)
-            for ts, t, s, n, src in rows if n >= (45 if src == "minute" else 3)]
+        rows = con.execute("SELECT ts, temp_c, load_w_sum, n, src, appl_w_sum, appl_n FROM "
+                           "hourly WHERE temp_c IS NOT NULL AND n > 0 AND ts + 3600 <= ? "
+                           "ORDER BY ts", (time.time(),)).fetchall()
+    plugs = bool(CFG.get("appliances"))
+    return [(ts, _features(ts, t, _lag(temps, ts)), base_kw(s, n, a, an),
+             (1.0 if src == "minute" else 0.5) * (0.5 if plugs and not an else 1.0))
+            for ts, t, s, n, src, a, an in rows if n >= (45 if src == "minute" else 3)]
 
 def fit_trend(train):
     """Weighted line: kW against the mean of now and last-12-h temperature,
@@ -857,13 +942,21 @@ def load_at(t):
 def export_hourly_csv():
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["hour", "temp_c", "load_kwh", "readings", "source"])
+    names = [a["name"] for a in CFG.get("appliances") or []]
+    w.writerow(["hour", "temp_c", "load_kwh", "appliances_kwh", "base_kwh", "readings", "source"]
+               + [f"{x}_kwh" for x in names])
     with db() as con:
-        for ts, temp, s, n, src in con.execute(
-                "SELECT ts, temp_c, load_w_sum, n, src FROM hourly ORDER BY ts"):
+        per = {}
+        for ts, name, ws, n in con.execute("SELECT ts, name, w_sum, n FROM appliance_hourly"):
+            per[(ts, name)] = round(ws / n / 1000, 3) if n else ""
+        for ts, temp, s, n, src, a, an in con.execute(
+                "SELECT ts, temp_c, load_w_sum, n, src, appl_w_sum, appl_n FROM hourly ORDER BY ts"):
             w.writerow([dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="minutes"),
                         "" if temp is None else temp,
-                        "" if not n else round(s / n / 1000, 3), n or 0, src or ""])
+                        "" if not n else round(s / n / 1000, 3),
+                        "" if not an else round(a / an / 1000, 3),
+                        "" if not n else round(base_kw(s, n, a, an), 3), n or 0, src or ""]
+                       + [per.get((ts, x), "") for x in names])
     return out.getvalue()
 
 def describe_schedule(s):
@@ -894,6 +987,144 @@ def describe_plan(plan):
         (["forced charge " + ", ".join(v["charge"])] if v["charge"] else []) +
         (["discharge " + ", ".join(v["normal"])] if v["normal"] else []))
         for day, v in days.items())
+
+# ------------------------------------------------- steering, dry run -------
+# What the add-on would write to the inverter's schedule slots (2 forced
+# charge periods, 2 discharge windows) if it steered. NOTHING IS WRITTEN: the
+# result is only shown and logged. The inverter stays in self-consumption;
+# only the slots would change, the way you change them in iSolarCloud.
+#
+# Slot state: {"chg_on", "chg": [(start, end, target %)] * 2, "day",
+#              "dis_on", "dis": [(start, end)] * 2}; start == end is an empty slot.
+
+def _empty(s):
+    return s[0] == s[1]
+
+def _slots_of(sched):
+    """The inverter schedule as slot state."""
+    dis = sched.get("discharge_slots") or sched["discharge_windows"]
+    chg = sched.get("charge_slots") or sched["forced_charge"]
+    dis = ([(w["start"], w["end"]) for w in dis] + [("00:00", "00:00")] * 2)[:2]
+    chg = ([(w["start"], w["end"], int(w["target_soc"])) for w in chg]
+           + [("00:00", "00:00", 100)] * 2)[:2]
+    return {"chg_on": sched["forced_charge_on"], "chg": chg,
+            "day": sched["forced_charge_valid_day"],
+            "dis_on": sched["discharge_windows_on"], "dis": dis}
+
+def _assign(cur, want, now_hm):
+    """Put the wanted periods [(slot, started)] (time order, at most 2) into
+    the 2 slots with as few changes as possible: an identical slot is kept; a
+    period that has started goes into the running slot and keeps its start,
+    so only its end changes; the rest take empty or finished slots first.
+    Slots left over are cleared, so an old period doesn't repeat tomorrow."""
+    run = lambda s: not _empty(s) and _in_window(now_hm, {"start": s[0], "end": s[1]})
+    new, rest = [None, None], []
+    for w, started in want:
+        i = next((i for i in (0, 1) if new[i] is None and cur[i] == w), None)
+        if i is None and started:
+            i = next((i for i in (0, 1) if new[i] is None and run(cur[i])), None)
+            if i is not None:
+                w = (cur[i][0],) + w[1:]
+        if i is None:
+            rest.append(w)
+        else:
+            new[i] = w
+    for w in rest:
+        i = min((i for i in (0, 1) if new[i] is None),
+                key=lambda i: (run(cur[i]), not _empty(cur[i])))
+        new[i] = w
+    for i in (0, 1):
+        if new[i] is None:
+            new[i] = cur[i] if _empty(cur[i]) else ("00:00", "00:00") + cur[i][2:]
+    return new
+
+def steer_target(plan, cur, now):
+    """Slot state that makes the inverter follow the plan from `now`. The
+    inverter only compares clock times and repeats the slots every day, so a
+    period that hasn't started is written only when its clock span doesn't
+    hold the time now and it starts within 24 h; otherwise it would also run
+    today. It is written later, when a slot is free and it fits."""
+    soon = now + dt.timedelta(hours=24)
+    hm = f"{now:%H:%M}"
+    def want(mode):
+        out = []
+        for b in plan:
+            if b["mode"] != mode or b["end"] <= now or len(out) == 2:
+                continue
+            w = (f"{b['start']:%H:%M}", f"{b['end']:%H:%M}")
+            if mode == "charge":
+                w += (int(b["target_soc"]),)
+            started = b["start"] <= now
+            if _empty(w) or (not started and (b["start"] >= soon or
+                                              _in_window(hm, {"start": w[0], "end": w[1]}))):
+                continue
+            out.append((w, started))
+        return out
+    chg = want("charge")
+    hold = any(b["mode"] == "hold" and b["end"] > now for b in plan)
+    return {"chg_on": bool(chg), "chg": _assign(cur["chg"], chg, hm) if chg else cur["chg"],
+            "day": 1 if chg else cur["day"],
+            # no hold in the plan: windows off, the battery may discharge any time
+            "dis_on": hold, "dis": _assign(cur["dis"], want("normal"), hm) if hold else cur["dis"]}
+
+def _slot_text(s):
+    return "empty" if _empty(s) else f"{s[0]}-{s[1]}" + (f" to {s[2]}%" if len(s) > 2 else "")
+
+def steer_diff(a, b):
+    """The writes that turn slot state a into b, as text."""
+    out = []
+    if a["chg_on"] != b["chg_on"]:
+        out.append("forced charge " + ("on" if b["chg_on"] else "off"))
+    if b["chg_on"] and a["day"] != b["day"]:
+        out.append("forced charge every day")
+    for key, label in (("chg", "charge slot"), ("dis", "discharge slot")):
+        on = b["chg_on"] if key == "chg" else b["dis_on"]
+        for i in (0, 1):
+            x, y = a[key][i], b[key][i]
+            if on and x != y and not (_empty(x) and _empty(y)):
+                out.append(f"{label} {i + 1}: {_slot_text(x)} -> {_slot_text(y)}")
+    if a["dis_on"] != b["dis_on"]:
+        out.append("discharge windows " + ("on" if b["dis_on"] else "off (discharge any time)"))
+    return out
+
+def describe_slots(s):
+    parts = []
+    if s["chg_on"]:
+        parts.append("forced charge " + (", ".join(_slot_text(x) for x in s["chg"]
+                                                  if not _empty(x)) or "none"))
+    if s["dis_on"]:
+        parts.append("discharge " + (", ".join(_slot_text(x) for x in s["dis"]
+                                               if not _empty(x)) or "never"))
+    else:
+        parts.append("discharge any time")
+    return "; ".join(parts)
+
+def steer_dry_run(now, plan, sched):
+    """Work out what steering would write now, as if it had written
+    everything before (the simulated slots), and log it. Writes nothing."""
+    if not sched or sched["ems_mode"] != 0:
+        STATE["steer_text"] = "inverter not in self-consumption mode: steering would do nothing"
+        return
+    actual = _slots_of(sched)
+    rows = []
+    if STATE.get("steer_actual") not in (None, actual):
+        rows.append(("manual", "you changed the schedule in iSolarCloud: steering would pause "
+                               "here (dry run carries on)"))
+    STATE["steer_actual"] = actual
+    sim = STATE.get("steer_sim") or actual
+    target = steer_target(plan, sim, now)
+    ch = steer_diff(sim, target)
+    if ch:
+        rows.append(("write", "; ".join(ch)))
+    STATE.update(steer_sim=target, steer_text=describe_slots(target))
+    ts = int(now.timestamp())
+    with db() as con:
+        for k, (kind, text) in enumerate(rows):
+            con.execute("INSERT OR REPLACE INTO steer_log VALUES (?,?,?,?)",
+                        (ts + k, kind, text, json.dumps(target)))
+    for kind, text in rows:
+        log.info("steering (dry run, nothing written): %s%s",
+                 "would write " if kind == "write" else "", text)
 
 def save_plan(now, plan, why):
     blocks = [{"start": x["start"].isoformat(), "end": x["end"].isoformat(),
@@ -948,7 +1179,7 @@ def forecast():
         b = mode_at(plan, t) if plan else None
         pm = ("peak" if b.get("peak") else b["mode"]) if b else "normal"
         p_hi = min(c["max_soc"] * 100, b.get("target_soc", 100)) if b else c["max_soc"] * 100
-        pkw, p_next = step(pm, p_soc, c["min_soc"] * 100, p_hi, c["charge_kw"], load)
+        pkw, p_next = step(pm, p_soc, c["min_soc"] * 100, p_hi, c["forced_charge_kw"], load)
         sm, skw, s_next = None, None, s_soc
         if sched:
             # The user rewrites the schedule every day, so each forced charge
@@ -1022,12 +1253,19 @@ class Web(BaseHTTPRequestHandler):
                     (since,)).fetchall()
                 last = con.execute(
                     "SELECT ts, schedule FROM schedules ORDER BY ts DESC LIMIT 1").fetchone()
+                steer_log = con.execute(
+                    "SELECT ts, kind, text FROM steer_log WHERE ts >= ? ORDER BY ts",
+                    (int(time.time()) - 86400,)).fetchall()
                 # measured hours, with the last prediction made before each hour began
-                hourly = con.execute(
-                    "SELECT h.ts, h.temp_c, CASE WHEN h.n > 0 THEN round(h.load_w_sum / h.n "
-                    "/ 1000, 3) END, h.n, (SELECT round(p.load_kw, 3) FROM predictions p "
-                    "WHERE p.ts = h.ts AND p.made <= h.ts ORDER BY p.made DESC LIMIT 1) "
-                    "FROM hourly h WHERE h.ts >= ? ORDER BY h.ts", (since,)).fetchall()
+                # [ts, temp, base kW (without plugs), readings, predicted kW, plugs kW]
+                hourly = [[ts, t, None if b is None else round(b, 3), n, p,
+                           round(a / an / 1000, 3) if an else None]
+                          for ts, t, s, n, p, a, an in con.execute(
+                    "SELECT h.ts, h.temp_c, h.load_w_sum, h.n, (SELECT round(p.load_kw, 3) "
+                    "FROM predictions p WHERE p.ts = h.ts AND p.made <= h.ts ORDER BY p.made "
+                    "DESC LIMIT 1), h.appl_w_sum, h.appl_n FROM hourly h WHERE h.ts >= ? "
+                    "ORDER BY h.ts", (since,))
+                          for b in [base_kw(s, n, a, an)]]
             sched = None
             if last:
                 s = json.loads(last[1])
@@ -1040,6 +1278,7 @@ class Web(BaseHTTPRequestHandler):
             self.send(200, "application/json", json.dumps(
                 {"samples": rows, "plans": plans, "schedule": sched, "hourly": hourly,
                  "plan": {"text": describe_plan(STATE.get("plan")), "why": STATE.get("why")},
+                 "steer": {"text": STATE.get("steer_text"), "log": steer_log},
                  "load_pred": load_pred,
                  "forecast": forecast(), "now": int(time.time()), "cfg": {
                     "min_soc": CFG["min_soc"], "max_soc": CFG["max_soc"],
@@ -1088,7 +1327,7 @@ def run_once(demo=False):
         slots, inv = demo_data(now)
     else:
         inv = read_inverter()
-        record_load(now.timestamp(), inv["load_power_w"])    # this minute's reading
+        record_load(now.timestamp(), inv["load_power_w"], read_appliances())  # this minute
         slots = fetch_prices()
     if not slots:
         log.warning("no prices - would stay in NORMAL")
@@ -1102,6 +1341,10 @@ def run_once(demo=False):
         print_plan(plan, why)
         save_plan(now, plan, why)
     STATE.update(plan=plan, price_end=slots[-1][0], why=why, plan_sig=sig)
+    try:
+        steer_dry_run(now, plan, inv.get("schedule"))
+    except Exception as e:
+        log.warning("steering dry run failed: %s", e)
     b = mode_at(STATE["plan"], now) or {"mode": "normal", "avg": None}
     price_now = buy_price(slots[0][1])
     log.info("SOC %.0f%%  load %.0f W  PV %.0f W  grid %+.0f W  price %.2f SEK -> would: %s",
@@ -1171,7 +1414,7 @@ def main():
                 log.error("run failed: %s - would fall back to NORMAL", e)
         else:
             try:
-                record_load(time.time(), read_load_w())
+                record_load(time.time(), read_load_w(), read_appliances())
             except Exception as e:
                 log.warning("could not read house load: %s", e)
         time.sleep(60 - time.time() % 60 + 2)
