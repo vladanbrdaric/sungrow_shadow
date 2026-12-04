@@ -32,6 +32,13 @@ Every 15 minutes, from the real SOC, over the published prices:
    real SOC, a hold goes as soon as the battery holds more than expected
    (sun, lower load).
 
+   The inverter covers every quarter in a discharge window until the battery
+   is empty, whether that quarter pays or not. So the charging for the final
+   windows is sized two ways: only for the window quarters that pay, and for
+   all of them (charge a bit more at noon to reach an expensive 19:00). The
+   whole plan is made both ways and the one the simulation prices lower is
+   kept. The simulation charges to whole-percent targets, as iSolarCloud does.
+
    The planner also makes the same plan without the 2-window limit. If that
    saves at least `extra_windows_min_sek` more (default 5 SEK), it is used
    instead: iSolarCloud still only holds 2 windows, so the plan then needs a
@@ -165,6 +172,12 @@ place) and predicts the house load for the next 48 hours:
 3. With fewer, use a line fitted to all hours (load against temperature,
    never more load when warmer) plus the average shape of the day.
 4. With less than a day of measured hours, `assumed_load_kw`.
+5. Today's correction: if the house used more or less than predicted over
+   the last 6 hours (at least 3), the coming hours are scaled by that ratio
+   (within ±30 %), fading out over 12 hours. Example: Thursday ran 24 % below
+   prediction, so the next hour is planned at 1.21 kW instead of 1.60. The
+   stored predictions stay uncorrected, so the error on the page measures the
+   model itself. The page footer says when a correction is active.
 
 Every prediction is stored (`predictions` table) so the page can show the
 measured load next to what was predicted beforehand, and the error. The

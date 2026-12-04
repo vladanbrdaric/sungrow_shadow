@@ -419,8 +419,11 @@ function info() {
 function loadText() {
   const lp = data.load_pred || {}, b = lp.basis, st = lp.station;
   if (!b || !b.hours) return `House load: not enough measured hours yet, assumed ${data.cfg.assumed_load_kw} kW.`;
+  const adj = b.bias != null && Math.abs(b.bias - 1) >= 0.02
+    ? ` Today the house used ${f(Math.abs(b.bias - 1) * 100, 0)} % ${b.bias < 1 ? "less" : "more"} than predicted` +
+      ` over the last ${b.bias_hours} hours, so the next hours are adjusted (fading out over 12 hours).` : "";
   return `House load predicted from ${b.hours} measured hours (${f(b.tmin)} to ${f(b.tmax)} °C)` +
-    (st ? `, temperature from SMHI ${st.name} (${st.km} km).` : ".");
+    (st ? `, temperature from SMHI ${st.name} (${st.km} km).` : ".") + adj;
 }
 function stats() {
   const [t0, t1] = view, h = STEP / 3600, items = [];

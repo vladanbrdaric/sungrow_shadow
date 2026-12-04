@@ -123,7 +123,8 @@ heuristic; the DP optimiser below stays the next step, mainly for PV.
 
 The user does not want to switch the EMS mode (forced charge/discharge): it
 would change how the inverter runs self-consumption. Instead the app may
-later rewrite the 2 + 2 schedule slots as time passes. Steps:
+later rewrite the 2 + 2 schedule slots as time passes. Details, open
+problems and exit criteria: `Prod_Release_Plan.md`. Steps:
 
 1. **Dry run (0.6.1, built):** what would be written, on the page and in
    `steer_log`. Nothing is written.

@@ -269,23 +269,27 @@ def make_plan(slots, soc_pct):
             out.append(s)
         return out
 
-    def allocate(order, must=False):
+    by_price = sorted([(pr[j], j) for j in range(n)] + [(p_ref, n)])   # n: the end
+
+    def allocate(order, must=False, full=False):
         """Cover quarters in `order` (most expensive first) with the cheapest
         energy that pays off. `must`: these are the final discharge windows:
-        no spread margin needed, and never charge inside them."""
+        no spread margin needed, and never charge inside them. `full`: size
+        for every window quarter, as the inverter covers them all until the
+        battery is empty, whether each one pays or not."""
         win = set(order) if must else set()
         dis, chg = [0.0] * n, [0.0] * n
+        soc = soc_after(dis, chg)
         for q in order:
             if chg[q] > 0 or need[q] <= 0:
                 continue
-            soc = soc_after(dis, chg)
             # Energy for q: charge at j before q, use what is in the battery
             # and refill it at j after q, or use it and leave it for later
             # (j = n, bought back at the cheapest price).
-            srcs = [(p_ref, n)] + [(pr[j], j) for j in range(n)
-                                   if j != q and dis[j] == 0 and j not in win and chg[j] < room[j]]
-            for p_src, j in sorted(srcs):
-                if pr[q] < p_src / eff + (0.0 if must else spread):
+            for p_src, j in by_price:                        # cheapest source first
+                if j < n and (j == q or dis[j] != 0 or j in win or chg[j] >= room[j]):
+                    continue
+                if not full and pr[q] < p_src / eff + (0.0 if must else spread):
                     break                                    # cheaper sources are used up
                 want = need[q] - dis[q]
                 if want <= 1e-6:
@@ -300,7 +304,13 @@ def make_plan(slots, soc_pct):
                     dis[q] += x
                     if j < n:
                         chg[j] += x
-                    soc = soc_after(dis, chg)
+                    # only the SOC between source and quarter changes
+                    if j < q:
+                        for i in range(j, q):
+                            soc[i] += x
+                    else:
+                        for i in range(q, j):
+                            soc[i] -= x
         return dis, chg
 
     def runs(mask):
@@ -349,16 +359,37 @@ def make_plan(slots, soc_pct):
     # inverter does: self-consumption drains the battery in time order, so a
     # merged window that is too long runs empty before its expensive end.
     def build(dmask, limit):
-        """Charging for discharge windows `dmask`: (cost, dis, chg, cmask, c_runs, soc)."""
-        dis, chg = allocate(sorted((i for i in range(n) if dmask[i]), key=lambda i: -pr[i]),
-                            must=True)
-        cmask, c_runs = pack([x > 0 for x in chg], blocked=dmask, limit=limit)
-        soc = soc_after(dis, chg)
-        target = [None] * n
-        for a_, b_ in runs(cmask):
-            for i in range(a_, b_):
-                target[i] = soc[b_ - 1]
-        return simulate(dmask, cmask, target), dis, chg, cmask, c_runs, soc, target
+        """Charging for discharge windows `dmask`: (cost, dis, chg, cmask,
+        c_runs, soc, target). Sized two ways: only for the window quarters
+        that pay, or for all of them (the inverter covers them all until the
+        battery is empty, so the first can charge too little to reach an
+        expensive end, e.g. 19:00). The simulation keeps the cheaper.
+        `sizing` "pays" uses only the first way (the whole plan is made both
+        ways and the cheaper kept, so the change can't make a plan worse)."""
+        key = (tuple(dmask), limit, sizing[0])
+        if key in cache:
+            return cache[key]
+        order = sorted((i for i in range(n) if dmask[i]), key=lambda i: -pr[i])
+        out = None
+        for full in ((False,) if sizing[0] == "pays" else (False, True)):
+            dis, chg = allocate(order, must=True, full=full)
+            cmask, c_runs = pack([x > 0 for x in chg], blocked=dmask, limit=limit)
+            soc = soc_after(dis, chg)
+            target = [None] * n
+            for a_, b_ in runs(cmask):
+                # iSolarCloud takes whole percent: the inverter charges to the
+                # target rounded up, so simulate exactly that
+                pct = min(c["max_soc"] * 100,
+                          math.ceil((c["min_soc"] * cap + soc[b_ - 1]) / cap * 100 - 1e-6))
+                for i in range(a_, b_):
+                    target[i] = pct / 100 * cap - c["min_soc"] * cap
+            r = (simulate(dmask, cmask, target), dis, chg, cmask, c_runs, soc, target)
+            if out is None or r[0] < out[0] - 1e-6:
+                out = r
+        cache[key] = out
+        return out
+
+    cache, sizing = {}, ["pays"]
 
     def simulate(dmask, cmask, target):
         """Grid cost when the inverter runs these windows and charge periods."""
@@ -414,7 +445,9 @@ def make_plan(slots, soc_pct):
         # Move window edges while it gets cheaper: a window longer than the
         # battery lasts runs empty before its end, so it may pay to start later
         # or stop earlier and keep energy for the expensive quarters. Tested
-        # against the current charging (fast), then the charging is sized again.
+        # against the current charging (fast); a longer window that doesn't pay
+        # with it is tested again with the charging sized for it (charge a bit
+        # more at noon to cover 19:00).
         cmask, target, packed = best[3], best[6], dmask
         cost = simulate(dmask, cmask, target)
         for stepq in (4, 1):
@@ -438,6 +471,12 @@ def make_plan(slots, soc_pct):
                         if c2 < cost - 0.01 or (not on and c2 <= cost + 1e-6):
                             dmask, cost, improved = m, c2, True
                             break
+                        if on:
+                            alt = build(m, limit)
+                            if alt[0] < cost - 0.01:
+                                dmask, cost, improved = m, alt[0], True
+                                cmask, target = alt[3], alt[6]
+                                break
                     if improved:
                         break
         alt = build(dmask, limit)
@@ -466,8 +505,14 @@ def make_plan(slots, soc_pct):
                     break
         return best, dmask
 
-    best, dmask = fit(2)
-    free, fmask = fit(None)
+    # The whole fit both ways (charging sized for the window quarters that
+    # pay / also for all of them); keep the cheaper of each.
+    fits = []
+    for mode in ("pays", "both"):
+        sizing[0] = mode
+        fits.append((fit(2), fit(None)))
+    (best, dmask), (free, fmask) = (min((f[k] for f in fits), key=lambda x: x[0][0])
+                                    for k in (0, 1))
     extra = best[0] - free[0]                    # what more windows would save
     windows = max((len(v) for v in per_day(fmask).values()), default=0)
     use_free = windows > 2 and extra >= c["extra_windows_min_sek"]
@@ -475,7 +520,7 @@ def make_plan(slots, soc_pct):
         best, dmask = free, fmask
     if not any(dmask):
         return normal, "not worth it: no discharge window saves 1 SEK or more"
-    _, dis, chg, cmask, c_runs, soc, _ = best
+    _, dis, chg, cmask, c_runs, soc, target = best
 
     # 4: blocks
     mode = ["charge" if cmask[i] else "normal" if dmask[i] else "hold" for i in range(n)]
@@ -488,8 +533,7 @@ def make_plan(slots, soc_pct):
         b = {"start": times[i], "end": times[k + 1] if k + 1 < n else end_all,
              "mode": mode[i], "avg": sum(pr[i:k + 1]) / (k + 1 - i), "peak": mode[i] == "normal"}
         if mode[i] == "charge":       # charge to what the battery should hold after the block
-            b["target_soc"] = min(c["max_soc"] * 100,
-                                  math.ceil((c["min_soc"] * cap + soc[k]) / cap * 100))
+            b["target_soc"] = round((c["min_soc"] * cap + target[k]) / cap * 100)
         blocks.append(b)
         i = k + 1
 
@@ -905,10 +949,32 @@ def predict_hour(train, trend, ts, temp, lag):
         out.update(kw=None, method="none")
     return out
 
+# Today's correction: when the house used more or less than predicted over the
+# last hours, the coming hours are scaled by that ratio (within ±30 %),
+# fading out over 12 hours.
+BIAS_HOURS, BIAS_LIMIT, BIAS_FADE_H = 6, 0.3, 12
+
+def recent_bias(now):
+    """(measured / predicted beforehand, hours) over the last BIAS_HOURS
+    complete hours, base load (without plugs). (1.0, hours) with under 3 hours."""
+    h0 = int(now) - int(now) % 3600
+    with db() as con:
+        rows = con.execute(
+            "SELECT h.load_w_sum, h.n, h.appl_w_sum, h.appl_n, (SELECT p.load_kw FROM "
+            "predictions p WHERE p.ts = h.ts AND p.made <= h.ts ORDER BY p.made DESC LIMIT 1) "
+            "FROM hourly h WHERE h.ts >= ? AND h.ts < ? AND h.n >= 45",
+            (h0 - BIAS_HOURS * 3600, h0)).fetchall()
+    pairs = [(base_kw(s, n, a, an), p) for s, n, a, an, p in rows if p]
+    if len(pairs) < 3:
+        return 1.0, len(pairs)
+    r = sum(m for m, _ in pairs) / sum(p for _, p in pairs)
+    return max(1 - BIAS_LIMIT, min(1 + BIAS_LIMIT, r)), len(pairs)
+
 def update_prediction():
-    """Predict the house load for the next 48 hours. The SMHI forecast is
-    fetched once an hour; every prediction is stored once an hour to measure
-    the error afterwards."""
+    """Predict the house load for the next 48 hours, corrected for how today
+    has gone so far (recent_bias). The SMHI forecast is fetched once an hour;
+    every prediction (uncorrected) is stored once an hour to measure the error
+    afterwards."""
     now = time.time()
     if not STATE.get("temp_fc") or now - STATE.get("temp_fc_at", 0) > 3600:
         STATE.update(temp_fc=fetch_temp_forecast(), temp_fc_at=now)
@@ -922,14 +988,20 @@ def update_prediction():
     for h in range(h0, h0 + 48 * 3600, 3600):
         if h in temps:
             pred[h] = predict_hour(train, trend, h, temps[h], _lag(temps, h))
+    bias, bias_n = recent_bias(now)
+    for h, p in pred.items():
+        p["kw_raw"] = p["kw"]
+        if p["kw"] is not None:
+            p["kw"] *= 1 + (bias - 1) * max(0.0, 1 - (h - h0) / 3600 / BIAS_FADE_H)
     ts_ = [f[0] for _, f, _, _ in train]
     STATE["pred"] = pred
     STATE["basis"] = {"hours": len(train), "tmin": min(ts_, default=None),
-                      "tmax": max(ts_, default=None)}
+                      "tmax": max(ts_, default=None), "bias": round(bias, 3),
+                      "bias_hours": bias_n}
     if STATE.get("pred_saved") != h0:
         with db() as con:
             con.executemany("INSERT OR REPLACE INTO predictions VALUES (?,?,?,?,?,?)",
-                            [(h, int(now), p["temp"], p["kw"], p["n"], p["method"])
+                            [(h, int(now), p["temp"], p["kw_raw"], p["n"], p["method"])
                              for h, p in pred.items() if h > now])
         STATE["pred_saved"] = h0
 
@@ -1335,10 +1407,14 @@ def run_once(demo=False):
     # Replan every run from the real SOC and the latest load prediction.
     # Stored and logged only when the plan changes (the first block's start
     # moves with the clock, so it isn't compared).
+    t0 = time.time()
     plan, why = make_plan(slots, inv["battery_soc_pct"])
-    sig = [(x["mode"], x["end"], x.get("target_soc")) for x in plan]
+    secs = time.time() - t0
+    (log.warning if secs > 60 else log.debug)("planning took %.1f s", secs)
+    sig =[(x["mode"], x["end"], x.get("target_soc")) for x in plan]
     if sig != STATE.get("plan_sig"):
         print_plan(plan, why)
+        log.info("  (planning took %.1f s)", secs)
         save_plan(now, plan, why)
     STATE.update(plan=plan, price_end=slots[-1][0], why=why, plan_sig=sig)
     try:
