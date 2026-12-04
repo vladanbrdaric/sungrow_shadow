@@ -114,7 +114,8 @@ Done in 0.6.2:
   one kept. Example: Friday 2026-12-04 charges 12:15-12:45 instead of only
   12:15-12:30 and covers 19:00-19:15 at 5.0-5.7 SEK.
 - Simulation charges to whole-percent targets, as iSolarCloud does.
-- Today's correction of the load prediction from the last 6 hours.
+- Today's correction of the load prediction from the last 6 hours (0.6.3:
+  light and dark hours apart, sunny hours left out, limit ±15 %).
 - Planning time logged, warning over 60 s; worst case 7.6 s on a PC.
 
 Regression check:

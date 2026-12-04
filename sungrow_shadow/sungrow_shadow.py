@@ -950,25 +950,64 @@ def predict_hour(train, trend, ts, temp, lag):
     return out
 
 # Today's correction: when the house used more or less than predicted over the
-# last hours, the coming hours are scaled by that ratio (within ±30 %),
-# fading out over 12 hours.
-BIAS_HOURS, BIAS_LIMIT, BIAS_FADE_H = 6, 0.3, 12
+# last hours, the coming hours are scaled by that ratio (within ±15 %),
+# fading out over 12 hours. Light and dark hours are corrected separately: a
+# ratio learned in daylight only corrects daylight hours, one learned in the
+# dark only dark hours. Sunny hours (solar over SUNNY_W on average) are left
+# out, since sun through the windows lowers the heating only while it shines.
+BIAS_HOURS, BIAS_LIMIT, BIAS_FADE_H, BIAS_MIN_H, SUNNY_W = 6, 0.15, 12, 3, 300
+
+def sun_times(day):
+    """(sunrise, sunset) as unix seconds for a date at CFG latitude/longitude,
+    computed locally (NOAA approximation, about a minute off). (x, x) when the
+    sun stays down all day, (start, end of day) when it stays up."""
+    g = 2 * math.pi / 365 * (day.timetuple().tm_yday - 1)
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g)
+            - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g)
+            - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                    - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    lat = math.radians(CFG["latitude"])
+    x = (math.cos(math.radians(90.833)) / (math.cos(lat) * math.cos(decl))
+         - math.tan(lat) * math.tan(decl))
+    noon = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc).timestamp() \
+        + (720 - 4 * CFG["longitude"] - eqt) * 60
+    if x >= 1:
+        return noon, noon
+    if x <= -1:
+        return noon - 43200, noon + 43200
+    ha = math.degrees(math.acos(x)) * 4 * 60
+    return noon - ha, noon + ha
+
+def is_light(h):
+    """True when the middle of the hour starting at `h` is between sunrise and sunset."""
+    mid = h + 1800
+    rise, set_ = sun_times(dt.datetime.fromtimestamp(mid).astimezone().date())
+    return rise <= mid < set_
 
 def recent_bias(now):
-    """(measured / predicted beforehand, hours) over the last BIAS_HOURS
-    complete hours, base load (without plugs). (1.0, hours) with under 3 hours."""
+    """{"light": (ratio, hours), "dark": (ratio, hours)}: measured / predicted
+    beforehand over the last BIAS_HOURS complete hours, base load (without
+    plugs), each over its own kind of hour. Sunny hours are skipped. Ratio 1.0
+    with under BIAS_MIN_H hours."""
     h0 = int(now) - int(now) % 3600
     with db() as con:
         rows = con.execute(
-            "SELECT h.load_w_sum, h.n, h.appl_w_sum, h.appl_n, (SELECT p.load_kw FROM "
-            "predictions p WHERE p.ts = h.ts AND p.made <= h.ts ORDER BY p.made DESC LIMIT 1) "
+            "SELECT h.ts, h.load_w_sum, h.n, h.appl_w_sum, h.appl_n, (SELECT p.load_kw FROM "
+            "predictions p WHERE p.ts = h.ts AND p.made <= h.ts ORDER BY p.made DESC LIMIT 1), "
+            "(SELECT AVG(s.pv_w) FROM samples s WHERE s.ts >= h.ts AND s.ts < h.ts + 3600) "
             "FROM hourly h WHERE h.ts >= ? AND h.ts < ? AND h.n >= 45",
             (h0 - BIAS_HOURS * 3600, h0)).fetchall()
-    pairs = [(base_kw(s, n, a, an), p) for s, n, a, an, p in rows if p]
-    if len(pairs) < 3:
-        return 1.0, len(pairs)
-    r = sum(m for m, _ in pairs) / sum(p for _, p in pairs)
-    return max(1 - BIAS_LIMIT, min(1 + BIAS_LIMIT, r)), len(pairs)
+    out = {}
+    for kind in ("light", "dark"):
+        pairs = [(base_kw(s, n, a, an), p) for ts, s, n, a, an, p, pv in rows
+                 if p and (pv or 0) <= SUNNY_W and is_light(ts) == (kind == "light")]
+        if len(pairs) < BIAS_MIN_H:
+            out[kind] = (1.0, len(pairs))
+            continue
+        r = sum(m for m, _ in pairs) / sum(p for _, p in pairs)
+        out[kind] = (max(1 - BIAS_LIMIT, min(1 + BIAS_LIMIT, r)), len(pairs))
+    return out
 
 def update_prediction():
     """Predict the house load for the next 48 hours, corrected for how today
@@ -988,16 +1027,17 @@ def update_prediction():
     for h in range(h0, h0 + 48 * 3600, 3600):
         if h in temps:
             pred[h] = predict_hour(train, trend, h, temps[h], _lag(temps, h))
-    bias, bias_n = recent_bias(now)
+    bias = recent_bias(now)
     for h, p in pred.items():
         p["kw_raw"] = p["kw"]
         if p["kw"] is not None:
-            p["kw"] *= 1 + (bias - 1) * max(0.0, 1 - (h - h0) / 3600 / BIAS_FADE_H)
+            r = bias["light" if is_light(h) else "dark"][0]
+            p["kw"] *= 1 + (r - 1) * max(0.0, 1 - (h - h0) / 3600 / BIAS_FADE_H)
     ts_ = [f[0] for _, f, _, _ in train]
     STATE["pred"] = pred
     STATE["basis"] = {"hours": len(train), "tmin": min(ts_, default=None),
-                      "tmax": max(ts_, default=None), "bias": round(bias, 3),
-                      "bias_hours": bias_n}
+                      "tmax": max(ts_, default=None),
+                      "bias": {k: [round(r, 3), n] for k, (r, n) in bias.items()}}
     if STATE.get("pred_saved") != h0:
         with db() as con:
             con.executemany("INSERT OR REPLACE INTO predictions VALUES (?,?,?,?,?,?)",
