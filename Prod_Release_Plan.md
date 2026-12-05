@@ -116,11 +116,19 @@ Done in 0.6.2:
 - Simulation charges to whole-percent targets, as iSolarCloud does.
 - Today's correction of the load prediction from the last 6 hours (0.6.3:
   light and dark hours apart, sunny hours left out, limit ±15 %).
-- Planning time logged, warning over 60 s; worst case 7.6 s on a PC.
+- Planning time logged, warning over 60 s.
+- 0.6.4: drop and fill takes the cheapest step, not the first that is
+  allowed, moves the window edges again after it, and all steps together
+  cost less than `min_window_sek`. Example: Saturday 2026-12-05 at 10:30,
+  flat prices 2.0-2.6 SEK, battery 98 %. Before: discharge from 10:30, empty
+  at 19:00. Now: hold until 13:00, discharge 13:00-21:30 (0.30 SEK cheaper).
 
 Regression check:
-- 29 replayed situations (Thursday and Friday, normal, cold and mild load).
-- None worse than 0.6.1; together 4.4 SEK better.
+- 41 replayed situations (Thursday, Friday and Saturday, normal, cold and
+  mild load).
+- 0.6.2: none worse than 0.6.1; together 4.4 SEK better.
+- 0.6.4: none worse than 0.6.3; together 2.1 SEK better. Planning time up
+  from 18 s to 30 s in the slowest case (two days of prices, cold) on a PC.
 - Each plan is priced by an independent simulation of the inverter.
 
 Rerun that check after every planner change. Keep it as a test in the repo.

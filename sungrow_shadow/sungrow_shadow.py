@@ -62,6 +62,7 @@ CFG = {
     # house load, so the prediction learns the house without them.
     "appliances": [],
     # Storage and web page
+    "show_dry_run": True,       # show the "Steering, dry run" box on the page
     "retention_days": 90,
     "db_path": "shadow.db",
     "web_port": 8099,
@@ -416,6 +417,52 @@ def make_plan(slots, soc_pct):
             out.setdefault(day[r[0]], []).append(r)
         return out
 
+    def edges(best, dmask, limit, resize=True):
+        # Move window edges while it gets cheaper: a window longer than the
+        # battery lasts runs empty before its end, so it may pay to start later
+        # or stop earlier and keep energy for the expensive quarters. Tested
+        # against the current charging (fast); a longer window that doesn't pay
+        # with it is tested again with the charging sized for it (charge a bit
+        # more at noon to cover 19:00).
+        lim = limit or 10 ** 9
+        cmask, target, packed = best[3], best[6], dmask
+        cost = simulate(dmask, cmask, target)
+        for stepq in (4, 1):
+            improved = True
+            while improved:
+                improved = False
+                for a_, b_ in runs(dmask):
+                    for lo, hi, on in ((a_, a_ + stepq, False), (b_ - stepq, b_, False),
+                                       (a_ - stepq, a_, True), (b_, b_ + stepq, True)):
+                        lo, hi = max(0, lo), min(n, hi)
+                        if hi <= lo or (on and any(cmask[lo:hi])):
+                            continue
+                        m = dmask[:]
+                        for i in range(lo, hi):
+                            m[i] = on
+                        if any(len(v) > lim for v in per_day(m).values()):
+                            continue
+                        c2 = simulate(m, cmask, target)
+                        # extend only if cheaper; shrink also when it costs nothing
+                        # (no window running on after the battery is empty)
+                        if c2 < cost - 0.01 or (not on and c2 <= cost + 1e-6):
+                            dmask, cost, improved = m, c2, True
+                            break
+                        if on and resize:
+                            alt = build(m, limit)
+                            if alt[0] < cost - 0.01:
+                                dmask, cost, improved = m, alt[0], True
+                                cmask, target = alt[3], alt[6]
+                                break
+                    if improved:
+                        break
+        alt = build(dmask, limit)
+        if alt[0] <= best[0] + 1e-6:
+            best = alt
+        else:
+            dmask = packed
+        return best, dmask
+
     def fit(limit):
         """Windows for at most `limit` discharge windows a day (None: no limit)."""
         lim = limit or 10 ** 9
@@ -442,67 +489,35 @@ def make_plan(slots, soc_pct):
             if not options:
                 break
             best, dmask = min(((build(m, limit), m) for m in options), key=lambda x: x[0][0])
-        # Move window edges while it gets cheaper: a window longer than the
-        # battery lasts runs empty before its end, so it may pay to start later
-        # or stop earlier and keep energy for the expensive quarters. Tested
-        # against the current charging (fast); a longer window that doesn't pay
-        # with it is tested again with the charging sized for it (charge a bit
-        # more at noon to cover 19:00).
-        cmask, target, packed = best[3], best[6], dmask
-        cost = simulate(dmask, cmask, target)
-        for stepq in (4, 1):
-            improved = True
-            while improved:
-                improved = False
-                for a_, b_ in runs(dmask):
-                    for lo, hi, on in ((a_, a_ + stepq, False), (b_ - stepq, b_, False),
-                                       (a_ - stepq, a_, True), (b_, b_ + stepq, True)):
-                        lo, hi = max(0, lo), min(n, hi)
-                        if hi <= lo or (on and any(cmask[lo:hi])):
-                            continue
-                        m = dmask[:]
-                        for i in range(lo, hi):
-                            m[i] = on
-                        if any(len(v) > lim for v in per_day(m).values()):
-                            continue
-                        c2 = simulate(m, cmask, target)
-                        # extend only if cheaper; shrink also when it costs nothing
-                        # (no window running on after the battery is empty)
-                        if c2 < cost - 0.01 or (not on and c2 <= cost + 1e-6):
-                            dmask, cost, improved = m, c2, True
-                            break
-                        if on:
-                            alt = build(m, limit)
-                            if alt[0] < cost - 0.01:
-                                dmask, cost, improved = m, alt[0], True
-                                cmask, target = alt[3], alt[6]
-                                break
-                    if improved:
-                        break
-        alt = build(dmask, limit)
-        if alt[0] <= best[0] + 1e-6:
-            best = alt
-        else:
-            dmask = packed
+        best, dmask = edges(best, dmask, limit)
         # Drop windows that save less than min_window_sek, and fill holds
         # (before the first window or between two) that save less: the battery
         # keeps covering the house. Replanned every 15 min from the real SOC,
         # so a hold goes as soon as the battery holds more than expected.
-        changed = True
-        while changed:
-            changed = False
+        # Of the allowed steps the cheapest is taken, and all steps together
+        # cost less than min_window_sek against the plan before them.
+        ref, seen = best[0], {tuple(dmask)}
+        while True:
             rs = runs(dmask)
             holes = [(r1[1], r2[0]) for r1, r2 in zip(rs, rs[1:])]
             if rs and 0 < rs[0][0] and day[rs[0][0]] == day[0]:
                 holes.insert(0, (0, rs[0][0]))                  # hold from now
+            options = []
             for lo, hi, on in [r + (False,) for r in rs] + [h + (True,) for h in holes]:
                 m = dmask[:]
                 for i in range(lo, hi):
                     m[i] = on
+                if tuple(m) in seen:
+                    continue
                 alt = build(m, limit)
-                if alt[0] - best[0] < c["min_window_sek"]:
-                    best, dmask, changed = alt, m, True
-                    break
+                if alt[0] - ref < c["min_window_sek"] + 1.0:     # close: edges again
+                    alt, m = edges(alt, m, limit, resize=False)
+                if alt[0] - ref < c["min_window_sek"] and tuple(m) not in seen:
+                    options.append((alt[0], alt, m))
+            if not options:
+                break
+            _, best, dmask = min(options, key=lambda o: o[0])
+            seen.add(tuple(dmask))
         return best, dmask
 
     # The whole fit both ways (charging sized for the window quarters that
@@ -1390,7 +1405,8 @@ class Web(BaseHTTPRequestHandler):
             self.send(200, "application/json", json.dumps(
                 {"samples": rows, "plans": plans, "schedule": sched, "hourly": hourly,
                  "plan": {"text": describe_plan(STATE.get("plan")), "why": STATE.get("why")},
-                 "steer": {"text": STATE.get("steer_text"), "log": steer_log},
+                 "steer": {"text": STATE.get("steer_text"), "log": steer_log}
+                          if CFG.get("show_dry_run", True) else None,
                  "load_pred": load_pred,
                  "forecast": forecast(), "now": int(time.time()), "cfg": {
                     "min_soc": CFG["min_soc"], "max_soc": CFG["max_soc"],

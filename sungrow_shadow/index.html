@@ -25,6 +25,7 @@
   .hint { font-size: 12px; color: var(--muted); }
   .sched { font-size: 13px; color: var(--muted); margin-bottom: 12px; }
   .sched b { color: var(--text); font-weight: 600; }
+  .steerlog { max-height: calc(20 * 1.4em); line-height: 1.4em; overflow-y: auto; margin-top: 2px; }
   .panel { background: var(--panel); border: 1px solid var(--grid); border-radius: 10px;
            padding: 12px 12px 6px; margin-bottom: 12px; }
   .panel h2 { font-size: 13px; font-weight: 600; margin: 0 0 6px; color: var(--muted); }
@@ -403,13 +404,21 @@ function info() {
   const pl = data.plan || {};
   document.getElementById("plan").innerHTML = pl.text || pl.why
     ? `<b>Shadow plan:</b> ${pl.text || "self-consumption only"}<br><span>${pl.why || ""}</span>` : "";
+  document.getElementById("steer").hidden = !data.steer;     // show_dry_run off
   const st = data.steer || {}, sl = st.log || [], tm = ts => new Date(ts * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
   const nw = sl.filter(r => r[1] === "write").length;
+  // The log keeps 20 lines in view and scrolls; it stays at the newest line
+  // unless you have scrolled up to read older ones.
+  const old = document.querySelector("#steer .steerlog");
+  const atEnd = !old || old.scrollTop + old.clientHeight >= old.scrollHeight - 4, top = old ? old.scrollTop : 0;
   document.getElementById("steer").innerHTML = st.text
     ? `<b>Steering, dry run (nothing is written):</b> slots would be ${st.text}<br><span>` +
-      `${nw} would-write${nw === 1 ? "" : "s"} in the last 24 h` +
-      (sl.length ? ":<br>" + sl.map(r => `${tm(r[0])} ${r[1] === "write" ? "would write " : ""}${r[2]}`).join("<br>") : "") +
-      "</span>" : "";
+      `${nw} would-write${nw === 1 ? "" : "s"} in the last 24 h${sl.length ? ":" : ""}</span>` +
+      (sl.length ? `<div class="steerlog">` +
+        sl.map(r => `${tm(r[0])} ${r[1] === "write" ? "would write " : ""}${r[2]}`).join("<br>") + "</div>" : "")
+    : "";
+  const log = document.querySelector("#steer .steerlog");
+  if (log) log.scrollTop = atEnd ? log.scrollHeight : top;
   const fc = data.forecast;
   document.getElementById("foot").textContent =
     `${data.samples.length} saved samples, kept ${data.cfg.retention_days} days. ` +

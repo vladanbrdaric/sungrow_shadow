@@ -48,6 +48,7 @@ Release a new version: bump `version` in `sungrow_shadow/config.yaml` and push.
 | `assumed_load_kw` | 1.5 | House load for hours with no prediction yet |
 | `latitude`, `longitude` | Nässjö | Picks the nearest SMHI station |
 | `appliances` | empty | Plug power sensors, see [Appliance plugs](#appliance-plugs) |
+| `show_dry_run` | true | Show the "Steering, dry run" box on the page. The dry run still runs and logs when hidden |
 | `retention_days` | 90 | Days of data kept (minimum 90) |
 | `charge_kw`, `min_block_hours` | | No longer used, kept so old configurations still load |
 
@@ -88,9 +89,12 @@ Every 15 minutes, from the real SOC, until the end of the published prices
      at noon to reach an expensive 19:00.
    - **Drop and fill:** a window that saves less than `min_window_sek` is
      dropped. A hold before the first window, or between two windows, that
-     saves less is filled, so the battery keeps covering the house. Since
-     each run starts from the real SOC, a hold goes as soon as the battery
-     holds more than expected (sun, lower load).
+     saves less is filled, so the battery keeps covering the house. Every
+     such step is tested, the window edges are moved again after it, and
+     the cheapest step is taken. All steps together cost less than
+     `min_window_sek` against the plan before them. Since each run starts
+     from the real SOC, a hold goes as soon as the battery holds more than
+     expected (sun, lower load).
 4. **Size the charging.** The inverter covers every window quarter, whether
    it pays or not. So the charging is sized two ways: only for the window
    quarters that pay, and for all of them. The whole plan is made both ways,
