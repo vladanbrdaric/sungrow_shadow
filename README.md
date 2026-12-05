@@ -172,7 +172,9 @@ history in view they show:
 There are three charts on one timeline with a dotted NOW line. Measured
 history is on the left. On the right, both schedules are simulated from the
 current SOC to the end of the published prices. Your schedule is blue, the
-plan orange.
+plan orange. Each line has a checkbox in its legend to hide it, for example
+to see the plan where it lies under your schedule. All lines are on when
+the page opens.
 - **Battery power:** + charging, − discharging, with a mode strip for each
   schedule.
 - **SOC and price.**

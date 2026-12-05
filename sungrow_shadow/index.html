@@ -33,6 +33,8 @@
   .legend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
   .legend i.dash { border-top-style: dashed; }
   .legend i.band { height: 10px; border: 0; border-radius: 2px; }
+  .legend label { cursor: pointer; user-select: none; white-space: nowrap; }
+  .legend input { margin: 0 4px 0 0; vertical-align: middle; accent-color: var(--muted); }
   canvas { display: block; width: 100%; cursor: grab; }
   canvas.drag { cursor: grabbing; }
   .nav { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -84,8 +86,8 @@
 <div class="panel">
   <h2>Battery power (kW): + charging, − discharging</h2>
   <div class="legend">
-    <span><i style="border-color:var(--yours)"></i>Your schedule: actual before NOW, expected after</span>
-    <span><i style="border-color:var(--plan)"></i>Shadow plan</span>
+    <label><input type="checkbox" data-line="p_yours" checked><i style="border-color:var(--yours)"></i>Your schedule: actual before NOW, expected after</label>
+    <label><input type="checkbox" data-line="p_plan" checked><i style="border-color:var(--plan)"></i>Shadow plan</label>
     <span><i class="dash" style="border-color:var(--muted)"></i>After NOW: expected</span>
   </div>
   <div class="legend">
@@ -100,9 +102,9 @@
 <div class="panel">
   <h2>State of charge (%) and price (SEK/kWh)</h2>
   <div class="legend">
-    <span><i style="border-color:var(--yours)"></i>SOC, your schedule</span>
-    <span><i style="border-color:var(--plan)"></i>SOC, shadow plan</span>
-    <span><i style="border-color:var(--price)"></i>Price (right axis)</span>
+    <label><input type="checkbox" data-line="s_yours" checked><i style="border-color:var(--yours)"></i>SOC, your schedule</label>
+    <label><input type="checkbox" data-line="s_plan" checked><i style="border-color:var(--plan)"></i>SOC, shadow plan</label>
+    <label><input type="checkbox" data-line="s_price" checked><i style="border-color:var(--price)"></i>Price (right axis)</label>
   </div>
   <canvas id="soc" height="220"></canvas>
 </div>
@@ -110,11 +112,11 @@
 <div class="panel">
   <h2>House load and solar (kW), outdoor temperature (°C)</h2>
   <div class="legend">
-    <span><i style="border-color:var(--pv)"></i>Solar (PV), measured every 15 min</span>
-    <span><i style="border-color:var(--load)"></i>House load per hour, measured (without appliance plugs)</span>
-    <span><i style="border-color:var(--other)"></i>Including appliance plugs</span>
-    <span><i class="dash" style="border-color:var(--load)"></i>Predicted from temperature</span>
-    <span><i style="border-color:var(--temp)"></i>Outdoor, SMHI (right axis; dashed = forecast)</span>
+    <label><input type="checkbox" data-line="l_pv" checked><i style="border-color:var(--pv)"></i>Solar (PV), measured every 15 min</label>
+    <label><input type="checkbox" data-line="l_load" checked><i style="border-color:var(--load)"></i>House load per hour, measured (without appliance plugs)</label>
+    <label><input type="checkbox" data-line="l_plugs" checked><i style="border-color:var(--other)"></i>Including appliance plugs</label>
+    <label><input type="checkbox" data-line="l_pred" checked><i class="dash" style="border-color:var(--load)"></i>Predicted from temperature</label>
+    <label><input type="checkbox" data-line="l_temp" checked><i style="border-color:var(--temp)"></i>Outdoor, SMHI (right axis; dashed = forecast)</label>
   </div>
   <canvas id="load" height="220"></canvas>
 </div>
@@ -127,6 +129,12 @@ const GAP = 40 * 60, STEP = 15 * 60;
 // history sample: [ts, soc, battery_w, planned_w, plan_mode, price, load_w, pv_w, grid_w, sched_mode]
 // forecast row:   [ts, price, plan_mode, sched_mode, plan_w, sched_w, plan_soc, sched_soc]
 let data = null, view = null, hoverTs = null;
+// Lines switched off with the legend checkboxes (all on when the page opens).
+const hidden = new Set(), on = k => !hidden.has(k);
+document.querySelectorAll(".legend input[data-line]").forEach(cb => cb.addEventListener("change", () => {
+  cb.checked ? hidden.delete(cb.dataset.line) : hidden.add(cb.dataset.line);
+  draw();
+}));
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const MODE = { charge: "Forced charge", hold: "Hold (no discharge)", normal: "May discharge",
                peak: "May discharge (peak)", other: "Other EMS mode" };
@@ -305,10 +313,14 @@ function draw() {
   xAxis(p);
   clip(p);
   p.g.strokeStyle = css("--muted"); p.g.beginPath(); p.g.moveTo(p.L, py(0)); p.g.lineTo(p.w - p.R, py(0)); p.g.stroke();
-  stepLine(p, hv.map(r => [r[0], r[3] / 1000]), py, css("--plan"), null, data.now);
-  stepLine(p, hv.map(r => [r[0], r[2] / 1000]), py, css("--yours"), null, data.now);
-  stepLine(p, fv.map(r => [r[0], r[4] / 1000]), py, css("--plan"), [6, 4], fEnd);
-  stepLine(p, fv.map(r => [r[0], r[5] == null ? null : r[5] / 1000]), py, css("--yours"), [6, 4], fEnd);
+  if (on("p_plan")) {
+    stepLine(p, hv.map(r => [r[0], r[3] / 1000]), py, css("--plan"), null, data.now);
+    stepLine(p, fv.map(r => [r[0], r[4] / 1000]), py, css("--plan"), [6, 4], fEnd);
+  }
+  if (on("p_yours")) {
+    stepLine(p, hv.map(r => [r[0], r[2] / 1000]), py, css("--yours"), null, data.now);
+    stepLine(p, fv.map(r => [r[0], r[5] == null ? null : r[5] / 1000]), py, css("--yours"), [6, 4], fEnd);
+  }
   p.g.restore();
   crosshair(p);
 
@@ -325,11 +337,15 @@ function draw() {
   yAxis(s, niceTicks(0, pmax, 4), ry, "R", v => v.toFixed(1));
   xAxis(s);
   clip(s);
-  stepLine(s, hv.map(r => [r[0], r[5]]), ry, css("--price"), null, data.now);
-  stepLine(s, fv.map(r => [r[0], r[1]]), ry, css("--price"), null, fEnd);
-  stepLine(s, hv.map(r => [r[0], r[1]]), sy, css("--yours"), null, data.now);
-  stepLine(s, fv.map(r => [r[0], r[6]]), sy, css("--plan"), [6, 4], fEnd);
-  stepLine(s, fv.map(r => [r[0], r[7]]), sy, css("--yours"), [6, 4], fEnd);
+  if (on("s_price")) {
+    stepLine(s, hv.map(r => [r[0], r[5]]), ry, css("--price"), null, data.now);
+    stepLine(s, fv.map(r => [r[0], r[1]]), ry, css("--price"), null, fEnd);
+  }
+  if (on("s_plan")) stepLine(s, fv.map(r => [r[0], r[6]]), sy, css("--plan"), [6, 4], fEnd);
+  if (on("s_yours")) {
+    stepLine(s, hv.map(r => [r[0], r[1]]), sy, css("--yours"), null, data.now);
+    stepLine(s, fv.map(r => [r[0], r[7]]), sy, css("--yours"), [6, 4], fEnd);
+  }
   s.g.restore();
   crosshair(s);
   drawLoad();
@@ -358,15 +374,20 @@ function drawLoad() {
   if (tlo < 0 && thi > 0) { c.g.strokeStyle = css("--temp"); c.g.globalAlpha = .25; c.g.beginPath();
     c.g.moveTo(c.L, ty(0)); c.g.lineTo(c.w - c.R, ty(0)); c.g.stroke(); c.g.globalAlpha = 1; }
   const H = 3600, nowH = data.now - data.now % H;
-  stepLine(c, hv.map(r => [r[0], r[1]]), ty, css("--temp"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H, 1.5);
-  stepLine(c, lv.filter(r => r[0] >= nowH).map(r => [r[0], r[1]]), ty, css("--temp"), [5, 4], null, H, 1.5);
-  stepLine(c, sv.map(r => [r[0], r[7] == null ? null : r[7] / 1000]), ky, css("--pv"), null, data.now);  // solar
-  stepLine(c, hv.map(r => [r[0], r[4]]), ky, css("--load"), [2, 3], null, H, 1.5);   // what was predicted
-  if (hv.some(r => r[5] != null))                                                    // incl. appliance plugs
+  if (on("l_temp")) {
+    stepLine(c, hv.map(r => [r[0], r[1]]), ty, css("--temp"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H, 1.5);
+    stepLine(c, lv.filter(r => r[0] >= nowH).map(r => [r[0], r[1]]), ty, css("--temp"), [5, 4], null, H, 1.5);
+  }
+  if (on("l_pv")) stepLine(c, sv.map(r => [r[0], r[7] == null ? null : r[7] / 1000]), ky, css("--pv"), null, data.now);  // solar
+  if (on("l_pred")) {
+    stepLine(c, hv.map(r => [r[0], r[4]]), ky, css("--load"), [2, 3], null, H, 1.5);   // what was predicted
+    stepLine(c, lv.filter(r => r[0] + H > data.now).map(r => [Math.max(r[0], data.now), r[2]]), ky, css("--load"), [6, 4], null, H);
+  }
+  if (on("l_plugs") && hv.some(r => r[5] != null))                                   // incl. appliance plugs
     stepLine(c, hv.map(r => [r[0], r[2] == null ? null : r[2] + (r[5] || 0)]), ky, css("--other"), null,
              Math.min(data.now, hv[hv.length - 1][0] + H), H, 1.5);
-  stepLine(c, hv.map(r => [r[0], r[2]]), ky, css("--load"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H);
-  stepLine(c, lv.filter(r => r[0] + H > data.now).map(r => [Math.max(r[0], data.now), r[2]]), ky, css("--load"), [6, 4], null, H);
+  if (on("l_load"))
+    stepLine(c, hv.map(r => [r[0], r[2]]), ky, css("--load"), null, Math.min(data.now, (hv.length ? hv[hv.length - 1][0] : 0) + H), H);
   c.g.restore();
   crosshair(c);
 }

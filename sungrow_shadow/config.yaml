@@ -1,5 +1,5 @@
 name: Sungrow Shadow Planner
-version: "0.6.4"
+version: "0.6.5"
 slug: sungrow_shadow
 description: 'Read-only battery planner for Sungrow SH10RT: covers the most expensive
   hours from the battery, sized by the temperature-based load prediction'
