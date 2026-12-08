@@ -35,7 +35,8 @@
   .legend i.band { height: 10px; border: 0; border-radius: 2px; }
   .legend label { cursor: pointer; user-select: none; white-space: nowrap; }
   .legend input { margin: 0 4px 0 0; vertical-align: middle; accent-color: var(--muted); }
-  canvas { display: block; width: 100%; cursor: grab; }
+  /* pan-y: one finger scrolls the page, two fingers are ours (pinch zoom) */
+  canvas { display: block; width: 100%; cursor: grab; touch-action: pan-y; }
   canvas.drag { cursor: grabbing; }
   .nav { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .nav button { border: 1px solid var(--grid); background: var(--panel); color: var(--text);
@@ -158,7 +159,7 @@ function resetView() {
 }
 const TOUCH = matchMedia("(hover: none)").matches;
 document.getElementById("hint").textContent = TOUCH
-  ? "Tap the chart for details. Use the buttons to move and zoom."
+  ? "Tap the chart for details. Pinch with two fingers to zoom and move, or use the buttons."
   : "Drag to move, Ctrl + scroll to zoom. Hover for details.";
 const pan = k => { if (!view) return; const d = (view[1] - view[0]) * k; view = clampView(view[0] + d, view[1] + d); hideTip(); draw(); };
 const zoom = k => { if (!view) return; const m = (view[0] + view[1]) / 2, h = (view[1] - view[0]) / 2 * k; view = clampView(m - h, m + h); hideTip(); draw(); };
@@ -590,6 +591,29 @@ for (const id of ["power", "soc", "load"]) {
     e.stopPropagation();
   });
   cv.addEventListener("dblclick", () => { if (!TOUCH) { resetView(); draw(); } });
+  // Two fingers: pinch zooms, moving both pans. The times under the fingers
+  // when they touch down stay under them. One finger is left to the page.
+  let pinch = null;
+  const fingers = e => [e.touches[0], e.touches[1]].map(t => xOf(cv, t)).sort((a, b) => a - b);
+  cv.addEventListener("touchstart", e => {
+    if (e.touches.length !== 2 || !data || !charts[id]) { pinch = null; return; }
+    e.preventDefault();
+    const c = charts[id], [x1, x2] = fingers(e);
+    pinch = { t1: c.t(x1), t2: c.t(x2) };
+    hideTip();
+  }, { passive: false });
+  cv.addEventListener("touchmove", e => {
+    if (!pinch || e.touches.length !== 2) return;
+    e.preventDefault();
+    const c = charts[id], [x1, x2] = fingers(e);
+    if (x2 - x1 < 20) return;                         // fingers too close to tell apart
+    const perPx = (pinch.t2 - pinch.t1) / (x2 - x1);  // seconds per pixel
+    const a = pinch.t1 - (x1 - c.L) * perPx;
+    view = clampView(a, a + (c.w - c.L - c.R) * perPx);
+    draw();
+  }, { passive: false });
+  cv.addEventListener("touchend", e => { if (e.touches.length < 2) pinch = null; });
+  cv.addEventListener("touchcancel", () => { pinch = null; });
 }
 document.addEventListener("click", () => { if (TOUCH && hoverTs != null) { hideTip(); draw(); } });
 addEventListener("scroll", () => { if (TOUCH && tip.style.display === "block") { hideTip(); draw(); } }, { passive: true });
