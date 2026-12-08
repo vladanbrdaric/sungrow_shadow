@@ -176,7 +176,10 @@ document.getElementById("csv").onclick = () => {
 
 // ---- chart helpers ---------------------------------------------------------
 function setup(cv, T) {
-  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.getAttribute("height");
+  // The CSS height comes from the height="" attribute, read once: cv.height
+  // below writes that same attribute (times the pixel ratio).
+  cv.dataset.h ||= cv.getAttribute("height");
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.dataset.h;
   cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
   const c = { g, w, h, L: narrow() ? 46 : 60, R: narrow() ? 34 : 48, T, B: 24 };
