@@ -36,8 +36,9 @@ Release a new version: bump `version` in `sungrow_shadow/config.yaml` and push.
 |---|---|---|
 | `inverter_host`, `inverter_port`, `slave_id` | 192.168.0.118, 502, 1 | Modbus TCP connection |
 | `price_area` | SE3 | Spot price area |
-| `retail_markup`, `energy_tax`, `grid_transfer` | 0.05, 0, 0 | SEK/kWh excl. VAT, added to the spot price |
-| `vat` | 0.25 | Buy price = (spot + markup + tax + transfer) × (1 + VAT) |
+| `elcertifikat_ore`, `purchase_overhead_ore`, `origin_guarantees_ore`, `balance_fee_ore` | 0.001, 13.12, 0.16, 6.08 | Greenely's "Inkludera omkostnader" lines (elcertifikat, omkostnader elinköp, ursprungsgarantier, avgift för balansansvar), öre/kWh incl. VAT, as the app shows them |
+| `retail_markup`, `energy_tax`, `grid_transfer` | 0.03, 0, 0 | SEK/kWh excl. VAT, added to the spot price |
+| `vat` | 0.25 | Buy price = (spot + markup + tax + transfer) × (1 + VAT) + the öre lines / 100 |
 | `capacity_kwh` | 16 | Battery size |
 | `min_soc`, `max_soc` | 0.1, 1.0 | SOC limits the plan stays within |
 | `round_trip_eff` | 0.88 | Charge plus discharge losses (assumed, not measured yet) |
@@ -52,9 +53,10 @@ Release a new version: bump `version` in `sungrow_shadow/config.yaml` and push.
 | `retention_days` | 90 | Days of data kept (minimum 90) |
 | `charge_kw`, `min_block_hours` | | No longer used, kept so old configurations still load |
 
-Greenely and similar apps show prices including tax and transfer. Set
-`energy_tax` and `grid_transfer` from your bill (excl. VAT) so the plan's
-prices match. The order of the hours doesn't change, but the "is it worth
+Greenely's "Spotpris" is the spot price incl. VAT; with "Inkludera
+omkostnader" on it adds the four öre lines above, so the plan's price matches
+it. Energy tax and grid transfer come on the grid company's bill: set
+`energy_tax` and `grid_transfer` from it (excl. VAT) to include them. The order of the hours doesn't change, but the "is it worth
 it" sums do.
 
 ## How the plan is made

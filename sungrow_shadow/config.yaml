@@ -1,5 +1,5 @@
 name: Sungrow Shadow Planner
-version: "0.6.5"
+version: "0.6.6"
 slug: sungrow_shadow
 description: 'Read-only battery planner for Sungrow SH10RT: covers the most expensive
   hours from the battery, sized by the temperature-based load prediction'
@@ -20,7 +20,11 @@ options:
   inverter_port: 502
   slave_id: 1
   price_area: SE3
-  retail_markup: 0.05
+  elcertifikat_ore: 0.001
+  purchase_overhead_ore: 13.12
+  origin_guarantees_ore: 0.16
+  balance_fee_ore: 6.08
+  retail_markup: 0.03
   energy_tax: 0.0
   grid_transfer: 0.0
   vat: 0.25
@@ -45,6 +49,10 @@ schema:
   inverter_port: port
   slave_id: int
   price_area: list(SE1|SE2|SE3|SE4)
+  elcertifikat_ore: float
+  purchase_overhead_ore: float
+  origin_guarantees_ore: float
+  balance_fee_ore: float
   retail_markup: float
   energy_tax: float
   grid_transfer: float

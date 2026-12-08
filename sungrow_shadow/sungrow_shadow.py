@@ -34,8 +34,13 @@ CFG = {
     "inverter_port": 502,
     "slave_id": 1,
     "price_area": "SE3",
-    # Cost per kWh bought, SEK. Greenely shows prices incl. all of these.
-    "retail_markup": 0.05,      # excl. VAT
+    # Cost per kWh bought. Greenely's "Spotpris" is the spot price incl. VAT;
+    # its "Inkludera omkostnader" lines are in öre/kWh incl. VAT, set as shown.
+    "elcertifikat_ore": 0.001,
+    "purchase_overhead_ore": 13.12,     # Omkostnader - elinköp
+    "origin_guarantees_ore": 0.16,      # Ursprungsgarantier
+    "balance_fee_ore": 6.08,            # Avgift för balansansvar
+    "retail_markup": 0.03,      # SEK/kWh excl. VAT: Greenely adds 3 öre + VAT beyond the lines above
     "energy_tax": 0.0,          # excl. VAT
     "grid_transfer": 0.0,       # excl. VAT
     "vat": 0.25,
@@ -220,7 +225,10 @@ def fetch_prices():
 
 def buy_price(spot):
     c = CFG
-    return (spot + c["retail_markup"] + c["energy_tax"] + c["grid_transfer"]) * (1 + c["vat"])
+    ore = (c["elcertifikat_ore"] + c["purchase_overhead_ore"] + c["origin_guarantees_ore"]
+           + c["balance_fee_ore"])                                   # already incl. VAT
+    return ((spot + c["retail_markup"] + c["energy_tax"] + c["grid_transfer"]) * (1 + c["vat"])
+            + ore / 100)
 
 # -------------------------------------------------------------- planner -----
 def make_plan(slots, soc_pct):
