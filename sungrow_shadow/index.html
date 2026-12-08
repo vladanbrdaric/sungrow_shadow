@@ -175,11 +175,12 @@ document.getElementById("csv").onclick = () => {
 };
 
 // ---- chart helpers ---------------------------------------------------------
+// Chart heights in CSS pixels. Not read from the canvas: setting cv.height
+// below rewrites its height attribute (times the pixel ratio), so reading it
+// back made the chart about 3x taller on every redraw on a phone.
+const HEIGHT = { power: 340, soc: 220, load: 220 };
 function setup(cv, T) {
-  // The CSS height comes from the height="" attribute, read once: cv.height
-  // below writes that same attribute (times the pixel ratio).
-  cv.dataset.h ||= cv.getAttribute("height");
-  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = +cv.dataset.h;
+  const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = HEIGHT[cv.id];
   cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
   const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0);
   const c = { g, w, h, L: narrow() ? 46 : 60, R: narrow() ? 34 : 48, T, B: 24 };
