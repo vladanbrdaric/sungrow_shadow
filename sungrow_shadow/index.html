@@ -542,9 +542,21 @@ function showTip(e, ts) {
   if (html) html += lt; else if (lt) html = `<b>${hm(ts)}</b>` + lt;
   if (!html) { tip.style.display = "none"; return; }
   tip.innerHTML = html; tip.style.display = "block";
-  const x = e.clientX + 16, w = tip.offsetWidth;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  if (TOUCH) {
+    // Phone: above the chart, or under it if there is more room there, so the
+    // finger and the chart stay visible. Centred on the tap, inside the screen.
+    const r = e.currentTarget.getBoundingClientRect();
+    const above = r.top - 8 - h, below = r.bottom + 8;
+    const fitsAbove = above >= 8, fitsBelow = below + h <= innerHeight - 8;
+    tip.style.top = (fitsAbove || (!fitsBelow && r.top > innerHeight - r.bottom) ? Math.max(8, above)
+                     : Math.min(below, innerHeight - h - 8)) + "px";
+    tip.style.left = Math.max(8, Math.min(e.clientX - w / 2, innerWidth - w - 8)) + "px";
+    return;
+  }
+  const x = e.clientX + 16;
   tip.style.left = (x + w > innerWidth ? e.clientX - w - 16 : x) + "px";
-  tip.style.top = Math.min(e.clientY + 12, innerHeight - tip.offsetHeight - 8) + "px";
+  tip.style.top = Math.min(e.clientY + 12, innerHeight - h - 8) + "px";
 }
 function hideTip() { hoverTs = null; tip.style.display = "none"; }
 function xOf(cv, e) { return e.clientX - cv.getBoundingClientRect().left; }
